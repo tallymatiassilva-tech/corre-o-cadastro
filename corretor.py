@@ -1,0 +1,259 @@
+"""Compara a tela com o cadastro e aponta a I.E. correta.
+
+A referencia e o CCC (SEFAZ), nunca a tela. Se o cadastro devolve uma I.E.
+definitiva e ela difere do que a tela mostra, a correta e a do cadastro -
+mesmo que a da tela tenha formato plausivel para a UF.
+
+Regras:
+    CNPJ  -> consulta o CCC e compara a I.E.
+    CPF   -> nao consulta; pessoa fisica nao tem I.E., deve ficar vazia ou ISENTO.
+
+Este modulo nao grava nada: ele apenas decide qual e a I.E. correta.
+"""
+import re
+from dataclasses import dataclass, field
+
+from sintegra import so_digitos
+
+
+@dataclass
+class Bloco:
+    papel: str
+    cnpj: str = ""
+    ie: str = ""
+    razao: str = ""
+    uf: str = ""
+    extras: dict = field(default_factory=dict)
+
+
+# ------------------------------------------------- documento ---------------
+
+def tipo_documento(valor):
+    """Retorna 'cnpj', 'cpf' ou ''."""
+    digitos = so_digitos(valor)
+    if len(digitos) == 14:
+        return "cnpj"
+    if len(digitos) == 11:
+        return "cpf"
+    return ""
+
+
+def _dv_cnpj(digitos, pesos):
+    soma = sum(int(d) * p for d, p in zip(digitos, pesos))
+    resto = soma % 11
+    return "0" if resto < 2 else str(11 - resto)
+
+
+def cnpj_valido(valor):
+    d = so_digitos(valor)
+    if len(d) != 14 or len(set(d)) == 1:
+        return False
+
+    p1 = [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]
+    p2 = [6] + p1
+    return d[12] == _dv_cnpj(d[:12], p1) and d[13] == _dv_cnpj(d[:13], p2)
+
+
+def cpf_valido(valor):
+    d = so_digitos(valor)
+    if len(d) != 11 or len(set(d)) == 1:
+        return False
+
+    p1 = list(range(10, 1, -1))
+    p2 = list(range(11, 1, -1))
+
+    def dv(base, pesos):
+        soma = sum(int(x) * p for x, p in zip(base, pesos))
+        resto = soma % 11
+        return "0" if resto < 2 else str(11 - resto)
+
+    return d[9] == dv(d[:9], p1) and d[10] == dv(d[:10], p2)
+
+
+def documento_valido(valor):
+    tipo = tipo_documento(valor)
+    if tipo == "cnpj":
+        return cnpj_valido(valor)
+    if tipo == "cpf":
+        return cpf_valido(valor)
+    return False
+
+
+def documento_formatado(valor):
+    d = so_digitos(valor)
+    if len(d) == 14:
+        return "%s.%s.%s/%s-%s" % (d[:2], d[2:5], d[5:8], d[8:12], d[12:])
+    if len(d) == 11:
+        return "%s.%s.%s-%s" % (d[:3], d[3:6], d[6:9], d[9:])
+    return valor or ""
+
+
+# ------------------------------------------------- normalizacao ------------
+
+def texto(valor):
+    sem = re.sub(r"[^A-Za-z0-9 ]", " ", valor or "")
+    return re.sub(r"\s+", " ", sem).strip().upper()
+
+
+def ie_normalizada(valor):
+    bruto = (valor or "").strip()
+    if not bruto:
+        return ""
+    if re.search(r"ISENT", bruto, re.I):
+        return "ISENTO"
+    digitos = re.sub(r"\D", "", bruto)
+    return digitos or bruto.upper()
+
+
+# ------------------------------------------------- comparacao --------------
+
+def comparar(bloco, consulta=None):
+    """Devolve (divergencias, impedimento).
+
+    A tela nao e referencia: o cadastro e. Se o CCC respondeu com uma I.E.
+    definitiva, ela e a correta - mesmo que a da tela pareca valida.
+
+    impedimento so aparece quando NAO existe resposta utilizavel.
+    """
+    if not so_digitos(bloco.cnpj):
+        return [], ""
+
+    tipo = tipo_documento(bloco.cnpj)
+    if not tipo:
+        return [], ("documento na tela tem %d digito(s): nao e CPF nem CNPJ"
+                    % len(so_digitos(bloco.cnpj)))
+
+    if not documento_valido(bloco.cnpj):
+        return [], ("documento %s com digito verificador invalido: revisar na "
+                    "origem" % documento_formatado(bloco.cnpj))
+
+    uf = (bloco.uf or "").strip().upper()
+    atual = ie_normalizada(bloco.ie)
+
+    # pessoa fisica: nao existe I.E. de CPF
+    if tipo == "cpf":
+        if atual in ("", "ISENTO"):
+            return [], ""
+        return [], ("CPF com I.E. preenchida (%s): pessoa fisica nao tem I.E."
+                    % atual)
+
+    if len(uf) != 2:
+        return [], "UF ausente na tela"
+
+    if consulta is None:
+        return [], "sem consulta realizada"
+
+    if not consulta.respondida:
+        return [], "consulta indisponivel: %s" % (consulta.motivo or "erro")
+
+    if consulta.status == "ambiguo":
+        return [], consulta.motivo or "CNPJ com mais de uma inscricao: escolher"
+
+    situacao = consulta.situacao_chave
+
+    # sem registro na UF: nao ha I.E. ativa para copiar
+    if consulta.status == "nao_cadastrado_na_uf":
+        if atual in ("", "ISENTO"):
+            return [], ""
+        return [("ie", bloco.ie, "ISENTO",
+                 "sem registro no CCC em %s" % consulta.uf)], ""
+
+    oficial = (consulta.ie or "").strip()
+    if not oficial:
+        return [], ("cadastro em %s respondeu sem I.E. (situacao: %s)"
+                    % (consulta.uf, situacao or "vazia"))
+
+    if atual == ie_normalizada(oficial):
+        return [], ""
+
+    return [("ie", bloco.ie, oficial,
+             "CCC %s, %s" % (consulta.uf, situacao or "sem situacao"))], ""
+
+
+def conferencias(bloco, consulta):
+    """Divergencias que NAO devem ser gravadas: o CT-e segue o XML autorizado."""
+    if consulta is None or consulta.status != "ok":
+        return []
+
+    pares = {
+        "razao": (texto(bloco.razao), texto(getattr(consulta, "razao", ""))),
+        "endereco": (texto(bloco.extras.get("endereco")),
+                     texto(getattr(consulta, "endereco", ""))),
+        "cep": (so_digitos(bloco.extras.get("cep")),
+                so_digitos(getattr(consulta, "cep", ""))),
+        "cidade": (texto(bloco.extras.get("cidade")),
+                   texto(getattr(consulta, "cidade", ""))),
+        "bairro": (texto(bloco.extras.get("bairro")),
+                   texto(getattr(consulta, "bairro", ""))),
+        "uf": (texto(bloco.uf), texto(getattr(consulta, "uf", ""))),
+    }
+
+    return [
+        (campo, na_tela, oficial)
+        for campo, (na_tela, oficial) in pares.items()
+        if oficial and na_tela and na_tela != oficial
+    ]
+
+
+# ------------------------------------------------- plano -------------------
+
+def plano_de(blocos, sintegra):
+    """Consulta apenas CNPJ valido. CPF nao gasta requisicao."""
+    saida = []
+
+    for bloco in blocos:
+        consulta = None
+        if tipo_documento(bloco.cnpj) == "cnpj" and documento_valido(bloco.cnpj):
+            consulta = sintegra.consultar(bloco.uf, bloco.cnpj)
+
+        divergencias, impedimento = comparar(bloco, consulta)
+        saida.append(
+            {
+                "bloco": bloco,
+                "consulta": consulta,
+                "divergencias": divergencias,
+                "impedimento": impedimento,
+                "conferir": conferencias(bloco, consulta),
+            }
+        )
+
+    return saida
+
+
+def imprimir(plano):
+    print("%-13s %-22s %-4s %-16s %-16s %s"
+          % ("PAPEL", "DOCUMENTO", "UF", "IE NA TELA", "IE CORRETA", "SITUACAO"))
+    print("-" * 128)
+
+    for item in plano:
+        b, c = item["bloco"], item["consulta"]
+        tipo = tipo_documento(b.cnpj)
+
+        etiqueta = documento_formatado(b.cnpj) if b.cnpj else "-"
+        if tipo == "cpf":
+            etiqueta += " CPF"
+
+        correta = "-"
+        if item["impedimento"]:
+            situacao = "BLOQUEADO: " + item["impedimento"]
+        elif item["divergencias"]:
+            correta = item["divergencias"][0][2]
+            situacao = "CORRIGIR"
+        elif tipo == "cpf":
+            situacao = "pessoa fisica, nada a corrigir"
+        elif c is None or not c.respondida:
+            situacao = "sem consulta"
+        else:
+            correta = c.ie or ("ISENTO"
+                               if c.status == "nao_cadastrado_na_uf" else "-")
+            situacao = "OK"
+
+        print("%-13s %-22s %-4s %-16s %-16s %s"
+              % (b.papel[:13], etiqueta[:22], b.uf or "-",
+                 (b.ie or "-")[:16], (correta or "-")[:16], situacao))
+
+        for campo, na_tela, oficial_campo in item["conferir"]:
+            print("    conferir %-9s tela=%-24s ccc=%s"
+                  % (campo, (na_tela or "-")[:24], (oficial_campo or "-")[:24]))
+
+    print("-" * 128)

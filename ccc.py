@@ -1,0 +1,459 @@
+"""Consulta gratuita ao CCC - SEFAZ-BA. Base nacional, sem captcha.
+
+Formulario confirmado por inspecao:
+    txtCNPJ        CNPJ
+    txtie          Inscricao Estadual
+    CmdUF          UF
+    CmdSituacao    Situacao
+    CmdOrdenacao   Ordenacao
+    AplicarFiltro  unico submit valido
+    cpf_cnpj       radio (existe apenas rbt_cpf; ausente = CNPJ)
+
+Regras aprendidas em teste real:
+    - enviar os tres botoes de submit faz o ASP.NET disparar evento errado
+    - um CNPJ pode ter varias I.E.; vale a habilitada
+
+Pausa: aplicada ENTRE requisicoes, nunca antes da primeira, e apenas o
+tempo que faltar para completar o intervalo. Uma consulta isolada nao
+espera nada; consultas em sequencia continuam educadas com o servidor.
+"""
+
+import re
+import time
+import unicodedata
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+
+URL = (
+    "https://hnfe.sefaz.ba.gov.br/servicos/nfenc/Modulos/Geral/"
+    "NFENC_consulta_cadastro_ccc.aspx"
+)
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+
+MARCAS_VAZIO = (
+    "nenhum registro",
+    "nenhuma empresa",
+    "nao encontrad",
+    "nao existe",
+)
+
+
+def sem_acento(valor):
+    return unicodedata.normalize("NFKD", valor or "").encode("ascii", "ignore").decode()
+
+
+class _Tabelas(HTMLParser):
+    """Extrai todas as tabelas, inclusive as aninhadas, com pilha."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.tabelas = []
+        self._pilha = []
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t == "table":
+            self._pilha.append([])
+        elif t == "tr" and self._pilha:
+            self._pilha[-1].append([])
+        elif t in ("td", "th") and self._pilha and self._pilha[-1]:
+            self._pilha[-1][-1].append("")
+
+    def handle_data(self, data):
+        if not self._pilha:
+            return
+        linhas = self._pilha[-1]
+        if not linhas or not linhas[-1]:
+            return
+        linhas[-1][-1] += data
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "table" and self._pilha:
+            self.tabelas.append(self._pilha.pop())
+
+
+def _attr(tag, nome):
+    for padrao in ('%s="([^"]*)"' % nome, "%s='([^']*)'" % nome):
+        achado = re.search(padrao, tag, re.I)
+        if achado:
+            return achado.group(1)
+    return ""
+
+
+def _limpo(valor):
+    return " ".join((valor or "").split())
+
+
+def campos_do_form(html):
+    ocultos, visiveis = {}, {}
+    for tag in re.findall(r"<input[^>]*>", html, re.I):
+        nome = _attr(tag, "name")
+        if not nome:
+            continue
+        tipo = (_attr(tag, "type") or "text").lower()
+        if tipo == "hidden":
+            ocultos[nome] = _attr(tag, "value")
+        else:
+            visiveis[nome] = {
+                "tipo": tipo,
+                "id": _attr(tag, "id"),
+                "valor": _attr(tag, "value"),
+                "marcado": bool(re.search(r"\bchecked\b", tag, re.I)),
+            }
+    return ocultos, visiveis
+
+
+def selects_do_form(html):
+    saida = {}
+    for bloco in re.findall(r"<select[^>]*>.*?</select>", html, re.I | re.S):
+        abertura = bloco.split(">", 1)[0]
+        nome = _attr(abertura, "name")
+        if not nome:
+            continue
+        opcoes = []
+        for opt in re.findall(r"<option[^>]*>.*?</option>", bloco, re.I | re.S):
+            cabeca = opt.split(">", 1)[0]
+            corpo = opt.split(">", 1)[1] if ">" in opt else ""
+            opcoes.append(
+                {
+                    "valor": _attr(cabeca, "value"),
+                    "texto": _limpo(re.sub(r"<[^>]+>", " ", corpo)),
+                    "selecionado": bool(re.search(r"\bselected\b", cabeca, re.I)),
+                }
+            )
+        escolhido = next(
+            (o["valor"] for o in opcoes if o["selecionado"]),
+            opcoes[0]["valor"] if opcoes else "",
+        )
+        saida[nome] = {
+            "id": _attr(abertura, "id"),
+            "opcoes": opcoes,
+            "selecionado": escolhido,
+        }
+    return saida
+
+
+def valor_opcao(selects, nome, alvo):
+    info = selects.get(nome)
+    if not info or not alvo:
+        return None
+    alvo_n = _limpo(alvo).upper()
+    for o in info["opcoes"]:
+        if _limpo(o["texto"]).upper() == alvo_n:
+            return o["valor"]
+    for o in info["opcoes"]:
+        if alvo_n in _limpo(o["texto"]).upper():
+            return o["valor"]
+    return None
+
+
+def ler_resultado(html, cnpj=None, uf=None):
+    parser = _Tabelas()
+    parser.feed(html)
+
+    alvo = re.sub(r"\D", "", cnpj or "").zfill(14) if cnpj else ""
+    achados = []
+
+    for tabela in parser.tabelas:
+        colunas = None
+        for linha in tabela:
+            celulas = [_limpo(c) for c in linha]
+            baixo = [c.lower() for c in celulas]
+            junto = " ".join(baixo)
+
+            if "cnpj" in junto and "inscri" in junto:
+                colunas = {}
+                for i, c in enumerate(baixo):
+                    if "cnpj" in c:
+                        colunas["cnpj"] = i
+                    elif "inscri" in c:
+                        colunas["ie"] = i
+                    elif "raz" in c:
+                        colunas["razao"] = i
+                    elif re.search(r"\buf\b", c):
+                        colunas["uf"] = i
+                    elif "situa" in c:
+                        colunas["situacao"] = i
+                continue
+
+            if not colunas:
+                continue
+
+            registro = {
+                campo: (celulas[i] if i < len(celulas) else "")
+                for campo, i in colunas.items()
+            }
+            if not any(registro.values()):
+                continue
+
+            cnpj_linha = re.sub(r"\D", "", registro.get("cnpj", ""))
+            if alvo and cnpj_linha and cnpj_linha != alvo:
+                continue
+            if uf and registro.get("uf"):
+                if registro["uf"].upper()[:2] != uf.upper()[:2]:
+                    continue
+
+            achados.append(registro)
+
+    return achados
+
+
+class CCC:
+    def __init__(self, pausa=1.5, timeout=45):
+        self.pausa = pausa
+        self.timeout = timeout
+        self.cookies = {}
+        self.motivo = ""
+        self.ultima_requisicao = 0.0
+
+    # ------------------------------------------------------- pausa --
+
+    def _esperar(self):
+        """Espera so o que falta para completar o intervalo.
+
+        A primeira consulta nao espera nada. Se a consulta anterior ja
+        levou mais que self.pausa, tambem nao espera. Continua educado
+        com o servidor, sem penalizar a primeira chamada.
+        """
+        if not self.ultima_requisicao:
+            return
+        falta = self.pausa - (time.monotonic() - self.ultima_requisicao)
+        if falta > 0:
+            time.sleep(falta)
+
+    def _marcar(self):
+        self.ultima_requisicao = time.monotonic()
+
+    # -------------------------------------------------------- http --
+
+    def _abrir(self, url, dados=None):
+        req = urllib.request.Request(
+            url,
+            data=dados,
+            headers={
+                "User-Agent": UA,
+                "Accept": "text/html,application/xhtml+xml",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Cookie": "; ".join("%s=%s" % kv for kv in self.cookies.items()),
+            },
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            for bruto in resp.headers.get_all("Set-Cookie") or []:
+                par = bruto.split(";")[0]
+                if "=" in par:
+                    nome, valor = par.split("=", 1)
+                    self.cookies[nome.strip()] = valor.strip()
+            return resp.read().decode("utf-8", "replace")
+
+    def html_formulario(self):
+        return self._abrir(URL)
+
+    def _dados(self, html, cnpj, ie, uf, situacao):
+        """POST com um unico submit. Varios botoes quebram o ASP.NET."""
+        ocultos, _ = campos_do_form(html)
+        selects = selects_do_form(html)
+
+        dados = dict(ocultos)
+        dados["__EVENTTARGET"] = ""
+        dados["__EVENTARGUMENT"] = ""
+        dados["txtie"] = re.sub(r"[^0-9A-Za-z]", "", ie or "")
+        dados["txtCNPJ"] = re.sub(r"\D", "", cnpj or "")
+
+        if uf:
+            valor = valor_opcao(selects, "CmdUF", uf)
+            if valor is not None:
+                dados["CmdUF"] = valor
+        if situacao:
+            valor = valor_opcao(selects, "CmdSituacao", situacao)
+            if valor is not None:
+                dados["CmdSituacao"] = valor
+        if "CmdOrdenacao" in selects:
+            dados["CmdOrdenacao"] = selects["CmdOrdenacao"]["selecionado"]
+
+        dados["AplicarFiltro"] = "Aplicar Filtro"
+        return dados
+
+    # ---------------------------------------------------- consulta --
+
+    def consultar(self, cnpj=None, ie=None, uf=None, situacao="Todas"):
+        if not cnpj and not ie:
+            raise ValueError("informe cnpj ou ie")
+
+        self._esperar()
+        html = self.html_formulario()
+        dados = self._dados(html, cnpj, ie, uf, situacao)
+
+        try:
+            resposta = self._abrir(URL, urllib.parse.urlencode(dados).encode("utf-8"))
+        except Exception as exc:
+            self.motivo = "erro HTTP: %s" % exc
+            self._marcar()
+            return []
+
+        self._marcar()
+        linhas = ler_resultado(resposta, cnpj, uf)
+        if linhas:
+            self.motivo = ""
+            return linhas
+
+        texto = sem_acento(re.sub(r"<[^>]+>", " ", resposta)).lower()
+        if any(sem_acento(m) in texto for m in MARCAS_VAZIO):
+            self.motivo = "CCC sem registro para os dados informados"
+        else:
+            self.motivo = "CCC respondeu sem grade de resultado reconhecivel"
+        return []
+
+
+def _chave_situacao(texto_situacao):
+    from sintegra import Consulta
+
+    return Consulta(uf="", cnpj="", situacao=texto_situacao).situacao_chave
+
+
+def escolher_inscricao(linhas):
+    """Escolhe a I.E. que a SEFAZ aceita.
+
+    Um CNPJ pode ter varias inscricoes no CCC. Vale a habilitada.
+    Devolve (registro, aviso). registro None = ambiguidade.
+    """
+    if not linhas:
+        return None, ""
+    if len(linhas) == 1:
+        return linhas[0], ""
+
+    habilitadas = [
+        l for l in linhas if _chave_situacao(l.get("situacao")) == "habilitado"
+    ]
+    if len(habilitadas) == 1:
+        return habilitadas[0], (
+            "CNPJ com %d inscricoes no CCC; usada a habilitada" % len(linhas)
+        )
+    if len(habilitadas) > 1:
+        return None, (
+            "CNPJ com %d inscricoes habilitadas: conferir qual usar" % len(habilitadas)
+        )
+    return None, ("CNPJ com %d inscricoes e nenhuma habilitada: conferir" % len(linhas))
+
+
+def fonte_ccc(pausa=1.5):
+    """Fonte gratuita: (uf, cnpj) -> Consulta."""
+    from sintegra import Consulta
+
+    cliente = CCC(pausa=pausa)
+
+    def consultar(uf, cnpj):
+        uf = (uf or "").strip().upper()[:2]
+        try:
+            linhas = cliente.consultar(cnpj=cnpj, uf=uf)
+        except Exception as exc:
+            return Consulta(
+                uf=uf, cnpj=cnpj, status="falha", motivo="CCC indisponivel: %s" % exc
+            )
+
+        if not linhas:
+            status = (
+                "nao_cadastrado_na_uf" if "sem registro" in cliente.motivo else "falha"
+            )
+            return Consulta(uf=uf, cnpj=cnpj, status=status, motivo=cliente.motivo)
+
+        registro, aviso = escolher_inscricao(linhas)
+        if registro is None:
+            return Consulta(uf=uf, cnpj=cnpj, status="ambiguo", motivo=aviso)
+
+        return Consulta(
+            uf=(registro.get("uf") or uf).upper()[:2],
+            cnpj=re.sub(r"\D", "", registro.get("cnpj") or cnpj).zfill(14),
+            status="ok",
+            ie=re.sub(r"[^0-9A-Za-z]", "", registro.get("ie") or ""),
+            razao=_limpo(registro.get("razao")),
+            situacao=_limpo(registro.get("situacao")),
+            motivo=aviso,
+        )
+
+    # expoe o cliente: permite reaproveitar sessao/cookies e inspecionar
+    # o estado. Inofensivo quando nada externo le esse atributo.
+    consultar.cliente = cliente
+    return consultar
+
+
+def inspecionar():
+    cliente = CCC()
+    html = cliente.html_formulario()
+    ocultos, visiveis = campos_do_form(html)
+    selects = selects_do_form(html)
+
+    print("URL: %s\n" % URL)
+    print("ocultos: %s\n" % ", ".join(sorted(ocultos)))
+
+    print("campos visiveis:")
+    for nome, info in visiveis.items():
+        print(
+            "  %-18s id=%-18s tipo=%-8s valor=%-14s %s"
+            % (
+                nome,
+                info["id"],
+                info["tipo"],
+                info["valor"][:14],
+                "(marcado)" if info["marcado"] else "",
+            )
+        )
+
+    print("\nselects:")
+    for nome, info in selects.items():
+        print("  %s  (selecionado=%r)" % (nome, info["selecionado"]))
+        for o in info["opcoes"][:30]:
+            print("     value=%-8r %s" % (o["valor"], o["texto"]))
+
+
+def main():
+    import sys
+
+    if len(sys.argv) > 1 and sys.argv[1] == "--inspecionar":
+        inspecionar()
+        return
+
+    if len(sys.argv) < 3:
+        print("uso: python ccc.py --inspecionar")
+        print("     python ccc.py <UF> <CNPJ>")
+        return
+
+    uf, cnpj = sys.argv[1], sys.argv[2]
+    cliente = CCC()
+    linhas = cliente.consultar(cnpj=cnpj, uf=uf)
+
+    if not linhas:
+        print("sem resultado: %s" % cliente.motivo)
+        return
+
+    for reg in linhas:
+        print(
+            "CNPJ %s | IE %s | %s | %s | %s"
+            % (
+                reg.get("cnpj", "-"),
+                reg.get("ie", "-"),
+                reg.get("uf", "-"),
+                reg.get("razao", "-"),
+                reg.get("situacao", "-"),
+            )
+        )
+
+    registro, aviso = escolher_inscricao(linhas)
+    print()
+    if registro is None:
+        print("AMBIGUO: %s" % aviso)
+    else:
+        print(
+            "escolhida: IE %s (%s)"
+            % (registro.get("ie", "-"), registro.get("situacao", "-"))
+        )
+        if aviso:
+            print("aviso: %s" % aviso)
+
+
+if __name__ == "__main__":
+    main()

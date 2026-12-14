@@ -1,0 +1,10 @@
+{
+  "processo": "Cadastro.exe",
+  "campos": {
+    "remetente":    { "cnpj": "", "ie": "", "uf": "" },
+    "destinatario": { "cnpj": "", "ie": "", "uf": "" },
+    "tomador":      { "cnpj": "", "ie": "", "uf": "" },
+    "expedidor":    { "cnpj": "", "ie": "", "uf": "" },
+    "recebedor":    { "cnpj": "", "ie": "", "uf": "" }
+  }
+}

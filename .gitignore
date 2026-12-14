@@ -1,0 +1,31 @@
+# execucao
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# dados sensiveis: cache, auditoria, retratos da tela
+dados/
+captura.json
+*.csv
+*.db
+*.sqlite
+
+# estrutura interna da tela do sistema
+mapa.json
+
+# documentos com dados fiscais reais
+*.docx
+*.pdf
+*.xlsx
+*.xls
+
+# ambiente e credenciais
+.env
+.env.*
+*.log
+*.bak
+
+# editor
+.vscode/*
+!.vscode/tasks.json
