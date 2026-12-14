@@ -29,3 +29,12 @@ mapa.json
 # editor
 .vscode/*
 !.vscode/tasks.json
+# ferramentas locais e sobras de sessao
+patch.py
+fix_guardas.py
+corretor_antes_guardas.py
+assistente.py
+tela.py
+preencher.py
+teste_escrita_segura.py
+captura.json
