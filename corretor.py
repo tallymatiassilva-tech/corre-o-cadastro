@@ -6,14 +6,21 @@ mesmo que a da tela tenha formato plausivel para a UF.
 
 Regras:
     CNPJ  -> consulta o CCC e compara a I.E.
-    CPF   -> nao consulta; pessoa fisica nao tem I.E., deve ficar vazia ou ISENTO.
+    CPF   -> nao consulta; pessoa fisica nao tem I.E., deve ficar vazia,
+             ISENTO ou NAO CONTRIBUINTE.
 
 Este modulo nao grava nada: ele apenas decide qual e a I.E. correta.
 """
+
 import re
+import unicodedata
 from dataclasses import dataclass, field
 
 from sintegra import so_digitos
+
+# Valores legitimos de I.E. que nunca podem ser trocados por numero.
+# Sempre normalizados (sem acento, caixa alta).
+VALORES_ESPECIAIS = ("", "ISENTO", "NAO CONTRIBUINTE")
 
 
 @dataclass
@@ -27,6 +34,7 @@ class Bloco:
 
 
 # ------------------------------------------------- documento ---------------
+
 
 def tipo_documento(valor):
     """Retorna 'cnpj', 'cpf' ou ''."""
@@ -90,22 +98,35 @@ def documento_formatado(valor):
 
 # ------------------------------------------------- normalizacao ------------
 
+
 def texto(valor):
     sem = re.sub(r"[^A-Za-z0-9 ]", " ", valor or "")
     return re.sub(r"\s+", " ", sem).strip().upper()
+
+
+def _sem_acento(valor):
+    return unicodedata.normalize("NFKD", valor or "").encode("ascii", "ignore").decode()
 
 
 def ie_normalizada(valor):
     bruto = (valor or "").strip()
     if not bruto:
         return ""
-    if re.search(r"ISENT", bruto, re.I):
+
+    limpo = _sem_acento(bruto)
+
+    if re.search(r"ISENT", limpo, re.I):
         return "ISENTO"
+
     digitos = re.sub(r"\D", "", bruto)
-    return digitos or bruto.upper()
+    if digitos:
+        return digitos
+
+    return re.sub(r"\s+", " ", limpo.upper()).strip()
 
 
 # ------------------------------------------------- comparacao --------------
+
 
 def comparar(bloco, consulta=None):
     """Devolve (divergencias, impedimento).
@@ -120,22 +141,25 @@ def comparar(bloco, consulta=None):
 
     tipo = tipo_documento(bloco.cnpj)
     if not tipo:
-        return [], ("documento na tela tem %d digito(s): nao e CPF nem CNPJ"
-                    % len(so_digitos(bloco.cnpj)))
+        return [], (
+            "documento na tela tem %d digito(s): nao e CPF nem CNPJ"
+            % len(so_digitos(bloco.cnpj))
+        )
 
     if not documento_valido(bloco.cnpj):
-        return [], ("documento %s com digito verificador invalido: revisar na "
-                    "origem" % documento_formatado(bloco.cnpj))
+        return [], (
+            "documento %s com digito verificador invalido: revisar na "
+            "origem" % documento_formatado(bloco.cnpj)
+        )
 
     uf = (bloco.uf or "").strip().upper()
     atual = ie_normalizada(bloco.ie)
 
     # pessoa fisica: nao existe I.E. de CPF
     if tipo == "cpf":
-        if atual in ("", "ISENTO"):
+        if atual in VALORES_ESPECIAIS:
             return [], ""
-        return [], ("CPF com I.E. preenchida (%s): pessoa fisica nao tem I.E."
-                    % atual)
+        return [], ("CPF com I.E. preenchida (%s): pessoa fisica nao tem I.E." % atual)
 
     if len(uf) != 2:
         return [], "UF ausente na tela"
@@ -144,7 +168,11 @@ def comparar(bloco, consulta=None):
         return [], "sem consulta realizada"
 
     if not consulta.respondida:
-        return [], "consulta indisponivel: %s" % (consulta.motivo or "erro")
+        motivo = consulta.motivo or "erro"
+        # "indisponivel" seria mentira quando o CCC respondeu algo ilegivel
+        if consulta.status == "indeterminado":
+            return [], motivo
+        return [], "consulta indisponivel: %s" % motivo
 
     if consulta.status == "ambiguo":
         return [], consulta.motivo or "CNPJ com mais de uma inscricao: escolher"
@@ -153,21 +181,30 @@ def comparar(bloco, consulta=None):
 
     # sem registro na UF: nao ha I.E. ativa para copiar
     if consulta.status == "nao_cadastrado_na_uf":
-        if atual in ("", "ISENTO"):
+        if atual in VALORES_ESPECIAIS:
             return [], ""
-        return [("ie", bloco.ie, "ISENTO",
-                 "sem registro no CCC em %s" % consulta.uf)], ""
+        return [
+            ("ie", bloco.ie, "ISENTO", "sem registro no CCC em %s" % consulta.uf)
+        ], ""
 
     oficial = (consulta.ie or "").strip()
     if not oficial:
-        return [], ("cadastro em %s respondeu sem I.E. (situacao: %s)"
-                    % (consulta.uf, situacao or "vazia"))
+        return [], (
+            "cadastro em %s respondeu sem I.E. (situacao: %s)"
+            % (consulta.uf, situacao or "vazia")
+        )
 
     if atual == ie_normalizada(oficial):
         return [], ""
 
-    return [("ie", bloco.ie, oficial,
-             "CCC %s, %s" % (consulta.uf, situacao or "sem situacao"))], ""
+    return [
+        (
+            "ie",
+            bloco.ie,
+            oficial,
+            "CCC %s, %s" % (consulta.uf, situacao or "sem situacao"),
+        )
+    ], ""
 
 
 def conferencias(bloco, consulta):
@@ -177,14 +214,22 @@ def conferencias(bloco, consulta):
 
     pares = {
         "razao": (texto(bloco.razao), texto(getattr(consulta, "razao", ""))),
-        "endereco": (texto(bloco.extras.get("endereco")),
-                     texto(getattr(consulta, "endereco", ""))),
-        "cep": (so_digitos(bloco.extras.get("cep")),
-                so_digitos(getattr(consulta, "cep", ""))),
-        "cidade": (texto(bloco.extras.get("cidade")),
-                   texto(getattr(consulta, "cidade", ""))),
-        "bairro": (texto(bloco.extras.get("bairro")),
-                   texto(getattr(consulta, "bairro", ""))),
+        "endereco": (
+            texto(bloco.extras.get("endereco")),
+            texto(getattr(consulta, "endereco", "")),
+        ),
+        "cep": (
+            so_digitos(bloco.extras.get("cep")),
+            so_digitos(getattr(consulta, "cep", "")),
+        ),
+        "cidade": (
+            texto(bloco.extras.get("cidade")),
+            texto(getattr(consulta, "cidade", "")),
+        ),
+        "bairro": (
+            texto(bloco.extras.get("bairro")),
+            texto(getattr(consulta, "bairro", "")),
+        ),
         "uf": (texto(bloco.uf), texto(getattr(consulta, "uf", ""))),
     }
 
@@ -197,14 +242,21 @@ def conferencias(bloco, consulta):
 
 # ------------------------------------------------- plano -------------------
 
+
 def plano_de(blocos, sintegra):
-    """Consulta apenas CNPJ valido. CPF nao gasta requisicao."""
+    """Consulta apenas CNPJ valido e com UF. CPF e bloco sem UF nao gastam rede."""
     saida = []
 
     for bloco in blocos:
         consulta = None
-        if tipo_documento(bloco.cnpj) == "cnpj" and documento_valido(bloco.cnpj):
-            consulta = sintegra.consultar(bloco.uf, bloco.cnpj)
+        uf = (bloco.uf or "").strip()
+
+        if (
+            tipo_documento(bloco.cnpj) == "cnpj"
+            and documento_valido(bloco.cnpj)
+            and len(uf) == 2
+        ):
+            consulta = sintegra.consultar(uf, bloco.cnpj)
 
         divergencias, impedimento = comparar(bloco, consulta)
         saida.append(
@@ -221,8 +273,10 @@ def plano_de(blocos, sintegra):
 
 
 def imprimir(plano):
-    print("%-13s %-22s %-4s %-16s %-16s %s"
-          % ("PAPEL", "DOCUMENTO", "UF", "IE NA TELA", "IE CORRETA", "SITUACAO"))
+    print(
+        "%-13s %-22s %-4s %-16s %-16s %s"
+        % ("PAPEL", "DOCUMENTO", "UF", "IE NA TELA", "IE CORRETA", "SITUACAO")
+    )
     print("-" * 128)
 
     for item in plano:
@@ -244,16 +298,25 @@ def imprimir(plano):
         elif c is None or not c.respondida:
             situacao = "sem consulta"
         else:
-            correta = c.ie or ("ISENTO"
-                               if c.status == "nao_cadastrado_na_uf" else "-")
+            correta = c.ie or ("ISENTO" if c.status == "nao_cadastrado_na_uf" else "-")
             situacao = "OK"
 
-        print("%-13s %-22s %-4s %-16s %-16s %s"
-              % (b.papel[:13], etiqueta[:22], b.uf or "-",
-                 (b.ie or "-")[:16], (correta or "-")[:16], situacao))
+        print(
+            "%-13s %-22s %-4s %-16s %-16s %s"
+            % (
+                b.papel[:13],
+                etiqueta[:22],
+                b.uf or "-",
+                (b.ie or "-")[:16],
+                (correta or "-")[:16],
+                situacao,
+            )
+        )
 
         for campo, na_tela, oficial_campo in item["conferir"]:
-            print("    conferir %-9s tela=%-24s ccc=%s"
-                  % (campo, (na_tela or "-")[:24], (oficial_campo or "-")[:24]))
+            print(
+                "    conferir %-9s tela=%-24s ccc=%s"
+                % (campo, (na_tela or "-")[:24], (oficial_campo or "-")[:24])
+            )
 
     print("-" * 128)

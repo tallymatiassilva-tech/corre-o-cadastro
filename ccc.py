@@ -35,12 +35,25 @@ UA = (
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 )
 
+# Textos que o CCC devolve quando a consulta concluiu e nao ha registro.
+# Comparados sem acento e em minusculas.
 MARCAS_VAZIO = (
     "nenhum registro",
     "nenhuma empresa",
     "nao encontrad",
     "nao existe",
+    "nao retornou dados",
 )
+
+# Vocabulario de status_vazio:
+#   "ok"                  encontrou I.E.
+#   "nao_cadastrado_na_uf" consultou e nao ha registro para CNPJ+UF
+#   "indeterminado"        respondeu algo que nao foi possivel interpretar
+#   "falha"                nao concluiu (HTTP, DNS, timeout)
+STATUS_OK = "ok"
+STATUS_VAZIO = "nao_cadastrado_na_uf"
+STATUS_INDETERMINADO = "indeterminado"
+STATUS_FALHA = "falha"
 
 
 def sem_acento(valor):
@@ -194,6 +207,7 @@ def ler_resultado(html, cnpj=None, uf=None):
             cnpj_linha = re.sub(r"\D", "", registro.get("cnpj", ""))
             if alvo and cnpj_linha and cnpj_linha != alvo:
                 continue
+
             if uf and registro.get("uf"):
                 if registro["uf"].upper()[:2] != uf.upper()[:2]:
                     continue
@@ -209,6 +223,7 @@ class CCC:
         self.timeout = timeout
         self.cookies = {}
         self.motivo = ""
+        self.status_vazio = STATUS_FALHA
         self.ultima_requisicao = 0.0
 
     # ------------------------------------------------------- pausa --
@@ -268,15 +283,53 @@ class CCC:
             valor = valor_opcao(selects, "CmdUF", uf)
             if valor is not None:
                 dados["CmdUF"] = valor
+
         if situacao:
             valor = valor_opcao(selects, "CmdSituacao", situacao)
             if valor is not None:
                 dados["CmdSituacao"] = valor
+
         if "CmdOrdenacao" in selects:
             dados["CmdOrdenacao"] = selects["CmdOrdenacao"]["selecionado"]
 
         dados["AplicarFiltro"] = "Aplicar Filtro"
         return dados
+
+    # --------------------------------------------------- evidencia --
+
+    def _guardar_amostra(self, html, cnpj, uf):
+        """Guarda o HTML de layout desconhecido, uma vez por variante.
+
+        Serve para descobrir o texto real que o CCC usa quando nao ha
+        registro. Nunca pode derrubar a consulta.
+        """
+        try:
+            import datetime
+            import hashlib
+            from pathlib import Path
+
+            try:
+                from caminhos import pasta_dados
+
+                base = pasta_dados() / "amostras_ccc"
+            except Exception:
+                base = Path.cwd() / "amostras_ccc"
+
+            base.mkdir(parents=True, exist_ok=True)
+
+            marca = hashlib.sha1(html[:4000].encode("utf-8", "ignore")).hexdigest()[:10]
+            destino = base / ("%s_%s_%s.html" % (marca, uf or "XX", (cnpj or "")[-6:]))
+            if destino.exists():
+                return
+
+            cabecalho = "<!-- %s %s/%s -->\n" % (
+                datetime.datetime.now().isoformat(timespec="seconds"),
+                uf,
+                cnpj,
+            )
+            destino.write_text(cabecalho + html, encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
     # ---------------------------------------------------- consulta --
 
@@ -284,28 +337,39 @@ class CCC:
         if not cnpj and not ie:
             raise ValueError("informe cnpj ou ie")
 
+        # o cliente e unico por sessao: nao herdar estado da chamada anterior
+        self.motivo = ""
+        self.status_vazio = STATUS_FALHA
+
         self._esperar()
-        html = self.html_formulario()
-        dados = self._dados(html, cnpj, ie, uf, situacao)
 
         try:
+            html = self.html_formulario()
+            dados = self._dados(html, cnpj, ie, uf, situacao)
             resposta = self._abrir(URL, urllib.parse.urlencode(dados).encode("utf-8"))
         except Exception as exc:
             self.motivo = "erro HTTP: %s" % exc
+            self.status_vazio = STATUS_FALHA
             self._marcar()
             return []
 
         self._marcar()
+
         linhas = ler_resultado(resposta, cnpj, uf)
         if linhas:
             self.motivo = ""
+            self.status_vazio = STATUS_OK
             return linhas
 
         texto = sem_acento(re.sub(r"<[^>]+>", " ", resposta)).lower()
         if any(sem_acento(m) in texto for m in MARCAS_VAZIO):
             self.motivo = "CCC sem registro para os dados informados"
+            self.status_vazio = STATUS_VAZIO
         else:
             self.motivo = "CCC respondeu sem grade de resultado reconhecivel"
+            self.status_vazio = STATUS_INDETERMINADO
+            self._guardar_amostra(resposta, cnpj, uf)
+
         return []
 
 
@@ -323,20 +387,24 @@ def escolher_inscricao(linhas):
     """
     if not linhas:
         return None, ""
+
     if len(linhas) == 1:
         return linhas[0], ""
 
     habilitadas = [
         l for l in linhas if _chave_situacao(l.get("situacao")) == "habilitado"
     ]
+
     if len(habilitadas) == 1:
         return habilitadas[0], (
             "CNPJ com %d inscricoes no CCC; usada a habilitada" % len(linhas)
         )
+
     if len(habilitadas) > 1:
         return None, (
             "CNPJ com %d inscricoes habilitadas: conferir qual usar" % len(habilitadas)
         )
+
     return None, ("CNPJ com %d inscricoes e nenhuma habilitada: conferir" % len(linhas))
 
 
@@ -348,18 +416,25 @@ def fonte_ccc(pausa=1.5):
 
     def consultar(uf, cnpj):
         uf = (uf or "").strip().upper()[:2]
+
         try:
             linhas = cliente.consultar(cnpj=cnpj, uf=uf)
         except Exception as exc:
             return Consulta(
-                uf=uf, cnpj=cnpj, status="falha", motivo="CCC indisponivel: %s" % exc
+                uf=uf,
+                cnpj=cnpj,
+                status=STATUS_FALHA,
+                motivo="CCC indisponivel: %s" % exc,
             )
 
         if not linhas:
-            status = (
-                "nao_cadastrado_na_uf" if "sem registro" in cliente.motivo else "falha"
+            # estado vem do cliente, nao de busca em texto de mensagem
+            return Consulta(
+                uf=uf,
+                cnpj=cnpj,
+                status=cliente.status_vazio,
+                motivo=cliente.motivo,
             )
-            return Consulta(uf=uf, cnpj=cnpj, status=status, motivo=cliente.motivo)
 
         registro, aviso = escolher_inscricao(linhas)
         if registro is None:
@@ -368,7 +443,7 @@ def fonte_ccc(pausa=1.5):
         return Consulta(
             uf=(registro.get("uf") or uf).upper()[:2],
             cnpj=re.sub(r"\D", "", registro.get("cnpj") or cnpj).zfill(14),
-            status="ok",
+            status=STATUS_OK,
             ie=re.sub(r"[^0-9A-Za-z]", "", registro.get("ie") or ""),
             razao=_limpo(registro.get("razao")),
             situacao=_limpo(registro.get("situacao")),
@@ -427,7 +502,7 @@ def main():
     linhas = cliente.consultar(cnpj=cnpj, uf=uf)
 
     if not linhas:
-        print("sem resultado: %s" % cliente.motivo)
+        print("sem resultado [%s]: %s" % (cliente.status_vazio, cliente.motivo))
         return
 
     for reg in linhas:

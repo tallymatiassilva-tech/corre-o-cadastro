@@ -1,0 +1,8 @@
+pywinauto==0.6.9
+comtypes==1.5.0
+truststore==0.10.5
+requests==2.34.2
+validate-docbr==2.0.1
+certifi==2026.10.19
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10

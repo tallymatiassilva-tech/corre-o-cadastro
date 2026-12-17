@@ -1,101 +1,128 @@
-"""Verificador de I.E. em CT-e, com consulta do Simples Nacional.
-
+﻿"""Verificador de I.E. em CT-e, com consulta do Simples Nacional.
 Le a tela, consulta o CCC e informa a I.E. correta.
 A referencia e o cadastro da SEFAZ, nunca o que a tela mostra.
-
 Rapidez:
   * marque so os papeis que quer verificar antes de ler
   * uma unica divergencia ja vai copiada para a area de transferencia
   * a VPN so e sondada quando alguma consulta falha
   * a conexao e aquecida ao abrir, em segundo plano
   * o Simples tem cache proprio: repetir a consulta e instantaneo
-
 NAO escreve nada. NAO clica em 'Editar Dados'. NAO salva.
-
 Interface compacta: as constantes abaixo controlam o tamanho de tudo.
 Para checar a VPN sem abrir o app: python fonte_cache.py --status
 """
 
+# >>> ssl-sistema
+try:
+    import truststore as _truststore
+
+    _truststore.inject_into_ssl()
+except Exception:
+    pass
+# <<< ssl-sistema
+# >>> ancora-dados
+from caminhos import ancorar
+
+ancorar()
+# <<< ancora-dados
 import queue
 import threading
 import time
 import tkinter as tk
 import traceback
-from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 
+import ie_digito
+import tema
 from corretor import Bloco, documento_formatado, plano_de, tipo_documento
+from fonte_automatica import MODOS as MODOS_FONTE
+from fonte_automatica import abrir_fonte
 from sintegra import Sintegra
 
 PAPEIS = ("remetente", "destinatario", "tomador", "expedidor", "recebedor")
-COR = {"corrigir": "#a15c00", "bloqueado": "#b00020", "ok": "#0b6b2f"}
-
+COR = {
+    "corrigir": "#A86000",
+    "conferir": "#A86000",
+    "bloqueado": "#B3261E",
+    "ok": "#1E7A46",
+}
 # --- tamanho da interface: mexa so aqui ---
 FONTE = 8
 FONTE_MONO = 8
-ALTURA_LINHA = 16
+ALTURA_LINHA = 17
 ALTURA_LOG = 4
 JANELA = "820x470"
 MINIMO = (740, 400)
+# >>> diagnostico-rede
+import sys
+from pathlib import Path
+
+from diagnostico import abrir_diagnostico, rodar_standalone
 
 
+def _abrir_diagnostico_rede(janela_pai=None):
+    """Abre o diagnostico em processo separado; se falhar, abre janela filha."""
+    import subprocess
+
+    try:
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--diagnostico"]
+        else:
+            alvo = Path(__file__).resolve().with_name("diagnostico.py")
+            cmd = [sys.executable, str(alvo)]
+        subprocess.Popen(cmd)
+        return None
+    except Exception:
+        return abrir_diagnostico(janela_pai)
+
+
+if __name__ == "__main__" and "--diagnostico" in sys.argv:
+    rodar_standalone()
+    raise SystemExit(0)
+
+
+# <<< diagnostico-rede
 class Painel(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Verificador de I.E. em CT-e")
+        self.title("Verificador de I.E. em CT-e  |  " + tema.AUTORA)
         self.geometry(JANELA)
         self.minsize(*MINIMO)
-
         self._ajustar_fontes()
-
         self.fila = queue.Queue()
         self.ocupado = False
         self.leitor = None
         self.blocos = []
         self.plano = []
         self.corretas = {}
+        self.duvidosos = []
         self.simples_de = {}
         self.copiado_auto = ""
-
+        self.copiado_lote = False
         self.marcados = {p: tk.BooleanVar(value=True) for p in PAPEIS}
         self.consultar_simples = tk.BooleanVar(value=True)
-
+        self.modo_fonte = tk.StringVar(value="auto")
         self._montar()
         self.after(120, self._drenar)
         self.after(600, self._aquecer)
         self.protocol("WM_DELETE_WINDOW", self._fechar)
 
     # -------------------------------------------------------- visual --
-
     def _ajustar_fontes(self):
-        for nome in ("TkDefaultFont", "TkTextFont", "TkMenuFont"):
-            try:
-                tkfont.nametofont(nome).configure(size=FONTE)
-            except Exception:
-                pass
-        try:
-            tkfont.nametofont("TkHeadingFont").configure(size=FONTE, weight="bold")
-        except Exception:
-            pass
-
-        estilo = ttk.Style(self)
-        try:
-            estilo.theme_use("vista")
-        except Exception:
-            pass
-
-        estilo.configure("Treeview", font=("Segoe UI", FONTE), rowheight=ALTURA_LINHA)
-        estilo.configure("Treeview.Heading", font=("Segoe UI", FONTE, "bold"))
-        estilo.configure("TButton", padding=(3, 1))
-        estilo.configure("TCheckbutton", padding=(0, 0))
-        estilo.configure("TLabelframe.Label", font=("Segoe UI", FONTE, "bold"))
+        self.estilo = tema.aplicar(self, fonte=FONTE, altura_linha=ALTURA_LINHA)
 
     # ------------------------------------------------------ interface --
-
     def _montar(self):
-        topo = ttk.Frame(self, padding=(6, 5, 6, 0))
+        faixa = ttk.Frame(self, style="Faixa.TFrame")
+        faixa.pack(fill="x", side="top")
+        ttk.Label(faixa, text="Verificador de I.E. em CT-e", style="Faixa.TLabel").pack(
+            side="left"
+        )
+        ttk.Label(faixa, text="consulta CCC / SEFAZ", style="FaixaFraco.TLabel").pack(
+            side="right"
+        )
+        topo = ttk.Frame(self, padding=(6, 6, 6, 0))
         topo.pack(fill="x")
-
         self.botoes = {}
         for coluna, (rotulo, acao, largura) in enumerate(
             [
@@ -104,32 +131,57 @@ class Painel(tk.Tk):
                 ("Copiar todas", self.copiar_todas, 12),
             ]
         ):
-            b = ttk.Button(topo, text=rotulo, command=acao, width=largura)
+            b = ttk.Button(
+                topo,
+                text=rotulo,
+                command=acao,
+                width=largura,
+                style="Principal.TButton" if coluna == 0 else "TButton",
+            )
             b.grid(row=0, column=coluna, padx=(0, 4))
             self.botoes[rotulo] = b
-
-        escolha = ttk.LabelFrame(self, text=" O que verificar ", padding=(6, 2))
-        escolha.pack(fill="x", padx=6, pady=(4, 1))
-
+        # >>> diagnostico-rede
+        self.btn_rede = ttk.Button(
+            topo,
+            text="Testar rede (CNPJ)",
+            width=18,
+            command=lambda: _abrir_diagnostico_rede(self),
+        )
+        self.btn_rede.grid(row=0, column=3, padx=(0, 4))
+        # <<< diagnostico-rede
+        # >>> fonte de consulta
+        ttk.Label(topo, text="fonte", style="Fraco.TLabel").grid(
+            row=0, column=4, padx=(10, 4), sticky="e"
+        )
+        self.cmb_fonte = ttk.Combobox(
+            topo,
+            values=MODOS_FONTE,
+            width=8,
+            state="readonly",
+            textvariable=self.modo_fonte,
+        )
+        self.cmb_fonte.grid(row=0, column=5, sticky="w")
+        # <<< fonte de consulta
+        escolha = ttk.LabelFrame(self, text=" O que verificar ", padding=(6, 3))
+        escolha.pack(fill="x", padx=6, pady=(6, 2))
         for papel in PAPEIS:
             ttk.Checkbutton(
-                escolha, text=papel, variable=self.marcados[papel], command=self._contar
+                escolha,
+                text=papel,
+                variable=self.marcados[papel],
+                command=self._contar,
             ).pack(side="left", padx=(0, 8))
-
         ttk.Button(
             escolha, text="todos", width=5, command=lambda: self._marcar_todos(True)
         ).pack(side="left", padx=(3, 2))
         ttk.Button(
             escolha, text="limpar", width=6, command=lambda: self._marcar_todos(False)
         ).pack(side="left")
-
         ttk.Checkbutton(escolha, text="Simples", variable=self.consultar_simples).pack(
             side="left", padx=(8, 0)
         )
-
-        self.lbl_escopo = ttk.Label(escolha, text="", foreground="#666")
+        self.lbl_escopo = ttk.Label(escolha, text="", style="Fraco.TLabel")
         self.lbl_escopo.pack(side="right")
-
         self.lbl_pendente = ttk.Label(
             self,
             text="",
@@ -139,18 +191,15 @@ class Painel(tk.Tk):
             foreground=COR["corrigir"],
         )
         self.lbl_pendente.pack(fill="x")
-
         self.lbl_info = ttk.Label(
             self,
             text="Clique em 'Ler e verificar'.",
             padding=(6, 0, 6, 3),
-            foreground="#444",
+            style="Fraco.TLabel",
         )
         self.lbl_info.pack(fill="x")
-
         meio = ttk.Frame(self, padding=(6, 0, 6, 0))
         meio.pack(fill="both", expand=True)
-
         colunas = ("papel", "doc", "uf", "ie_tela", "ie_certa", "simples", "situacao")
         titulos = (
             "PAPEL",
@@ -162,7 +211,6 @@ class Painel(tk.Tk):
             "SITUACAO",
         )
         larguras = (74, 120, 28, 94, 94, 56, 250)
-
         self.tabela = ttk.Treeview(meio, columns=colunas, show="headings", height=6)
         for col, titulo, largura in zip(colunas, titulos, larguras):
             self.tabela.heading(col, text=titulo)
@@ -173,44 +221,46 @@ class Painel(tk.Tk):
                 anchor="w" if col == "situacao" else "center",
             )
         self.tabela.pack(side="left", fill="both", expand=True)
-
         barra = ttk.Scrollbar(meio, orient="vertical", command=self.tabela.yview)
         barra.pack(side="right", fill="y")
         self.tabela.configure(yscrollcommand=barra.set)
-
         for tag, cor in COR.items():
             self.tabela.tag_configure(tag, foreground=cor)
-
+        self.tabela.tag_configure("par", background=tema.LINHA_PAR)
+        self.tabela.tag_configure("impar", background=tema.LINHA_IMPAR)
         self.tabela.bind("<Double-1>", lambda e: self.copiar_ie())
         self.tabela.bind("<Control-c>", lambda e: self.copiar_ie())
-
-        baixo = ttk.Frame(self, padding=(6, 3, 6, 5))
+        baixo = ttk.Frame(self, padding=(6, 4, 6, 4))
         baixo.pack(fill="both")
-
         self.log = tk.Text(
             baixo,
             height=ALTURA_LOG,
             wrap="word",
             font=("Consolas", FONTE_MONO),
-            background="#fbfbfb",
+            background=tema.BRANCO,
+            foreground=tema.TEXTO,
+            insertbackground=tema.TEXTO,
             borderwidth=1,
             relief="solid",
+            padx=6,
+            pady=4,
         )
         self.log.pack(side="left", fill="both", expand=True)
-
         barra_log = ttk.Scrollbar(baixo, orient="vertical", command=self.log.yview)
         barra_log.pack(side="right", fill="y")
         self.log.configure(yscrollcommand=barra_log.set)
-
+        rodape = ttk.Frame(self, style="Rodape.TFrame")
+        rodape.pack(fill="x", side="bottom")
         self.status = ttk.Label(
-            self, text="pronto", padding=(6, 1), relief="sunken", anchor="w"
+            rodape, text="pronto", style="Status.TLabel", anchor="w"
         )
-        self.status.pack(fill="x", side="bottom")
-
+        self.status.pack(side="left", fill="x", expand=True)
+        ttk.Label(rodape, text=tema.AUTORA, style="Assinatura.TLabel", anchor="e").pack(
+            side="right"
+        )
         self._contar()
 
     # ------------------------------------------------ thread e fila ----
-
     def registrar(self, texto):
         self.fila.put(("log", texto, None))
 
@@ -242,15 +292,12 @@ class Painel(tk.Tk):
         try:
             while True:
                 tipo, dado, _ = self.fila.get_nowait()
-
                 if tipo == "log":
                     self.log.insert("end", str(dado).rstrip() + "\n")
                     self.log.see("end")
                     continue
-
                 self.ocupado = False
                 self._travar(False)
-
                 if tipo == "erro":
                     self.log.insert("end", str(dado).strip() + "\n")
                     self.log.see("end")
@@ -266,7 +313,6 @@ class Painel(tk.Tk):
                             self.informar("erro ao atualizar a tela")
         except queue.Empty:
             pass
-
         self.after(120, self._drenar)
 
     def informar(self, texto):
@@ -277,16 +323,17 @@ class Painel(tk.Tk):
         self.destroy()
 
     def _copiar(self, texto):
+        """Publica no clipboard sem processar eventos de entrada.
+        update() esvazia a fila inteira de eventos e pode reentrar no _drenar.
+        update_idletasks() so despacha o desenho, que e o que garante que o
+        Windows recebeu o clipboard.
+        """
         self.clipboard_clear()
         self.clipboard_append(texto)
-        self.update()
+        self.update_idletasks()
 
     # ------------------------------------------------------ aquecimento --
-
     def _aquecer(self):
-        """Conecta em segundo plano. Silencioso: se falhar, o erro real
-        aparece no primeiro clique."""
-
         def alvo():
             try:
                 from leitor import Leitor
@@ -308,7 +355,6 @@ class Painel(tk.Tk):
         threading.Thread(target=alvo, daemon=True).start()
 
     # ------------------------------------------------------ selecao ----
-
     def _marcar_todos(self, valor):
         for papel in PAPEIS:
             self.marcados[papel].set(valor)
@@ -323,7 +369,7 @@ class Painel(tk.Tk):
             self.lbl_escopo.configure(text="nenhum: todos", foreground=COR["corrigir"])
             return
         if len(escolhidos) == len(PAPEIS):
-            self.lbl_escopo.configure(text="os 5", foreground="#666")
+            self.lbl_escopo.configure(text="os 5", foreground=tema.TEXTO_FRACO)
             return
         self.lbl_escopo.configure(
             text="%d: %s" % (len(escolhidos), ", ".join(escolhidos)),
@@ -331,17 +377,16 @@ class Painel(tk.Tk):
         )
 
     # ---------------------------------------------------------- acoes --
-
     def verificar(self):
         escolhidos = self._selecionados() or list(PAPEIS)
         com_simples = self.consultar_simples.get()
+        modo_fonte = self.modo_fonte.get()
         self.registrar(
-            "=== lendo: %s%s ==="
-            % (", ".join(escolhidos), "  |  Simples" if com_simples else "")
+            "=== lendo: %s%s ===  |  fonte: %s"
+            % (", ".join(escolhidos), "  |  Simples" if com_simples else "", modo_fonte)
         )
 
         def trabalho():
-            from fonte_cache import fonte_cache
             from leitor import Leitor
 
             if com_simples:
@@ -355,10 +400,8 @@ class Painel(tk.Tk):
                     )
                 except Exception:
                     pass
-
             if self.leitor is None:
                 self.leitor = Leitor()
-
             self.leitor.conectar()
             self.registrar(
                 "janela: %r  |  %d de %d auto_id na tela"
@@ -368,9 +411,7 @@ class Painel(tk.Tk):
                     len(self.leitor._todos_auto_ids()),
                 )
             )
-
             retrato = self.leitor.ler_blocos(papeis=escolhidos, avisar=self.registrar)
-
             blocos = []
             for papel in escolhidos:
                 d = retrato.get(papel, {})
@@ -383,10 +424,8 @@ class Painel(tk.Tk):
                         uf=d.get("uf", ""),
                     )
                 )
-
-            fonte = fonte_cache(avisar=self.registrar)
+            fonte = abrir_fonte(modo=modo_fonte, avisar=self.registrar)
             plano = plano_de(blocos, Sintegra(fonte))
-
             sem_resposta = [
                 i["bloco"].papel
                 for i in plano
@@ -400,7 +439,6 @@ class Painel(tk.Tk):
                     "VPN/CCC: %s"
                     % ("alcancavel" if ok else "NAO ALCANCAVEL - " + motivo)
                 )
-
             simples_de = {}
             if com_simples:
                 from simples import consultar_simples
@@ -412,7 +450,6 @@ class Painel(tk.Tk):
                     simples_de[b.papel] = consultar_simples(
                         b.cnpj, avisar=self.registrar
                     )
-
             return plano, self.leitor.leituras, simples_de
 
         self._rodar("Ler e verificar", trabalho, self._pos_verificar)
@@ -422,31 +459,37 @@ class Painel(tk.Tk):
         self.plano = plano
         self.simples_de = simples_de
         self.corretas = {}
+        self.duvidosos = []
         self.copiado_auto = ""
+        self.copiado_lote = False
         self._limpar_tabela()
-
-        contagem = {"ok": 0, "corrigir": 0, "bloqueado": 0}
+        contagem = {"ok": 0, "conferir": 0, "corrigir": 0, "bloqueado": 0}
         optantes, sem_simples = [], []
-
         for indice, item in enumerate(plano):
             b, c = item["bloco"], item["consulta"]
             tipo = tipo_documento(b.cnpj)
-
             etiqueta = documento_formatado(b.cnpj) if b.cnpj else "-"
             if tipo == "cpf":
                 etiqueta += " CPF"
-
             certa = "-"
             curto = ""
-
             if item["impedimento"]:
                 situacao = "BLOQUEADO: " + item["impedimento"]
                 curto = "BLOQUEADO"
                 tag = "bloqueado"
             elif item["divergencias"]:
                 _, _, certa, motivo = item["divergencias"][0]
-                situacao = "CORRIGIR para %s   (%s)" % (certa, motivo)
-                curto = "CORRIGIR"
+                duvida = ie_digito.aviso(certa, b.uf)
+                if duvida:
+                    situacao = "CORRIGIR para %s   (%s)   ATENCAO: %s" % (
+                        certa,
+                        motivo,
+                        duvida,
+                    )
+                    curto = "CORRIGIR (DIGITO?)"
+                else:
+                    situacao = "CORRIGIR para %s   (%s)" % (certa, motivo)
+                    curto = "CORRIGIR"
                 tag = "corrigir"
                 self.corretas[str(indice)] = certa
             elif tipo == "cpf":
@@ -463,12 +506,17 @@ class Painel(tk.Tk):
                 certa = c.ie or (
                     "ISENTO" if c.status == "nao_cadastrado_na_uf" else "-"
                 )
-                situacao = "OK"
-                curto = "OK"
-                tag = "ok"
-
+                duvida = ie_digito.aviso(b.ie, b.uf)
+                if duvida:
+                    situacao = "OK no CCC, mas o digito nao fecha: %s" % duvida
+                    curto = "CONFERIR DIGITO"
+                    tag = "conferir"
+                    self.duvidosos.append(b.papel)
+                else:
+                    situacao = "OK"
+                    curto = "OK"
+                    tag = "ok"
             contagem[tag] += 1
-
             simples = simples_de.get(b.papel)
             rotulo_simples = (
                 simples.rotulo if simples else ("-" if not simples_de else "?")
@@ -478,7 +526,6 @@ class Painel(tk.Tk):
                     optantes.append(b.papel)
                 elif not simples.respondida:
                     sem_simples.append(b.papel)
-
             self.tabela.insert(
                 "",
                 "end",
@@ -492,9 +539,8 @@ class Painel(tk.Tk):
                     rotulo_simples,
                     curto,
                 ),
-                tags=(tag,),
+                tags=(tag, "par" if indice % 2 == 0 else "impar"),
             )
-
             self.registrar(
                 "  %-13s %-20s %-4s tela=%-14s certo=%-14s "
                 "simples=%-9s %s"
@@ -508,36 +554,30 @@ class Painel(tk.Tk):
                     situacao[:40],
                 )
             )
-
             if simples is not None and simples.detalhe:
                 self.registrar("                simples: %s" % simples.detalhe)
-
         info = (
-            "%d ok   |   %d corrigir   |   %d bloqueado   |   "
+            "%d ok   |   %d conferir   |   %d corrigir   |   %d bloqueado   |   "
             "%d leituras   |   %.1fs"
             % (
                 contagem["ok"],
+                contagem["conferir"],
                 contagem["corrigir"],
                 contagem["bloqueado"],
                 leituras,
                 gasto,
             )
         )
-
         if simples_de:
             info += "   |   Simples: %d optante" % len(optantes)
             if sem_simples:
                 info += ", %d sem resposta" % len(sem_simples)
-
         self.lbl_info.configure(text=info)
-
-        self._atualizar_destaque()
         self._copiar_automatico()
-
+        self._atualizar_destaque()
         self.informar(
             "%d correcao(oes) pendente(s) em %.1fs" % (contagem["corrigir"], gasto)
         )
-
         if sem_simples:
             self.registrar("\nSimples sem resposta: %s" % ", ".join(sem_simples))
             self.registrar("Rode: python simples.py --bruto <CNPJ>")
@@ -546,37 +586,50 @@ class Painel(tk.Tk):
         """Uma unica pendencia: copia sozinho, sem clique e sem popup."""
         if not self.corretas:
             return
-
         iid = sorted(self.corretas, key=int)[0]
         valor = self.corretas[iid]
         papel = self.plano[int(iid)]["bloco"].papel
-
         self._copiar(valor)
         self.copiado_auto = iid
+        self.copiado_lote = False
         self.registrar(
             "\nCOPIADO: %s -> %s   (cole na pagina e salve)" % (papel, valor)
         )
 
     def _atualizar_destaque(self):
+        """O rotulo descreve o clipboard, nao a lista de pendencias."""
         if not self.corretas:
+            if self.duvidosos:
+                self.lbl_pendente.configure(
+                    text="Sem I.E. a corrigir.  Conferir o digito de: %s"
+                    % ", ".join(self.duvidosos),
+                    foreground=COR["corrigir"],
+                )
+                return
             self.lbl_pendente.configure(
                 text="Nada a corrigir nos papeis verificados.", foreground=COR["ok"]
             )
             return
-
+        total = len(self.corretas)
         partes = []
         for iid, valor in sorted(self.corretas.items(), key=lambda t: int(t[0])):
             b = self.plano[int(iid)]["bloco"]
             partes.append("%s -> %s" % (b.papel, valor))
-
-        if len(self.corretas) == 1:
-            texto = "COPIADO: %s     cole na pagina e salve" % partes[0]
+        lista = "   |   ".join(partes)
+        if self.copiado_lote:
+            texto = "%d I.E. copiadas como tabela   (nao cole no Cadastro)" % total
+        elif self.copiado_auto and self.copiado_auto in self.corretas:
+            b = self.plano[int(self.copiado_auto)]["bloco"]
+            valor = self.corretas[self.copiado_auto]
+            texto = "COPIADO: %s -> %s" % (b.papel, valor)
+            if total > 1:
+                texto += "     (1 de %d - clique em outra linha para copiar)" % total
+            else:
+                texto += "     cole na pagina e salve"
+        elif total == 1:
+            texto = "1 correcao pendente:  %s" % lista
         else:
-            texto = "%d correcoes:  %s     (a 1a ja esta copiada)" % (
-                len(self.corretas),
-                "   |   ".join(partes),
-            )
-
+            texto = "%d correcoes, nenhuma copiada ainda:  %s" % (total, lista)
         self.lbl_pendente.configure(text=texto, foreground=COR["corrigir"])
 
     def _limpar_tabela(self):
@@ -589,14 +642,12 @@ class Painel(tk.Tk):
 
     def copiar_ie(self):
         iid = self._selecionado() or self.copiado_auto
-
         if not iid:
             if len(self.corretas) == 1:
                 iid = next(iter(self.corretas))
             else:
                 messagebox.showinfo("Selecione", "Clique na linha que quer copiar.")
                 return
-
         valor = self.corretas.get(iid)
         if not valor:
             item = self.plano[int(iid)]
@@ -608,17 +659,17 @@ class Painel(tk.Tk):
                     "O bloco %s nao tem I.E. a corrigir." % item["bloco"].papel,
                 )
             return
-
         papel = self.plano[int(iid)]["bloco"].papel
         self._copiar(valor)
         self.copiado_auto = iid
+        self.copiado_lote = False
         self.informar("copiado de %s: %s" % (papel, valor))
+        self._atualizar_destaque()
 
     def copiar_todas(self):
         if not self.corretas:
             messagebox.showinfo("Sem pendencias", "Nenhuma I.E. a corrigir.")
             return
-
         linhas = []
         for iid, valor in sorted(self.corretas.items(), key=lambda t: int(t[0])):
             b = self.plano[int(iid)]["bloco"]
@@ -626,10 +677,11 @@ class Painel(tk.Tk):
                 "%-13s %-22s %-4s %s"
                 % (b.papel, documento_formatado(b.cnpj) or "-", b.uf or "-", valor)
             )
-
         texto = "\n".join(linhas)
         self._copiar(texto)
+        self.copiado_lote = True
         self.informar("%d I.E. copiada(s)" % len(linhas))
+        self._atualizar_destaque()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,863 @@
+#requires -Version 5
+$ErrorActionPreference = "Stop"
+Set-Location -Path $PSScriptRoot
+
+$py = $null
+foreach ($c in @(".\.venv\Scripts\python.exe", "python", "py")) {
+    if ($c -like "*\*") { if (Test-Path $c) { $py = $c; break } }
+    elseif (Get-Command $c -ErrorAction SilentlyContinue) { $py = $c; break }
+}
+if (-not $py) { Write-Host "python nao encontrado" -ForegroundColor Red; exit 1 }
+Write-Host "usando: $py" -ForegroundColor DarkGray
+
+Write-Host "== 1/4 truststore" -ForegroundColor Cyan
+& $py -c "import truststore" 2>$null
+if ($LASTEXITCODE -ne 0) {
+    & $py -m pip install --quiet --disable-pip-version-check truststore
+    if ($LASTEXITCODE -ne 0) { Write-Host "  pip falhou - siga sem truststore" -ForegroundColor Yellow }
+} else { Write-Host "  ja instalado" }
+
+Write-Host "== 2/4 reescrevendo diagnostico.py" -ForegroundColor Cyan
+if (Test-Path ".\diagnostico.py") { Copy-Item ".\diagnostico.py" ".\diagnostico.py.bak" -Force }
+
+$novo = @'
+# -*- coding: utf-8 -*-
+"""
+diagnostico.py - teste de rede e consulta por CNPJ.
+
+Nao depende de Cadastro.exe, mapa.json nem da tela do painel.
+
+    python diagnostico.py                                 janela
+    python diagnostico.py --cli 39674645000145 SP         console
+    python diagnostico.py --fontes                        lista as fontes achadas
+    python diagnostico.py --fonte modulo:funcao            forca a fonte
+    python diagnostico.py --host hnfe.sefaz.ba.gov.br     salva host extra
+"""
+
+from __future__ import annotations
+
+import importlib
+import inspect
+import os
+import queue
+import re
+import socket
+import ssl
+import sys
+import threading
+import tkinter as tk
+import traceback
+from datetime import datetime
+from pathlib import Path
+from tkinter import ttk
+
+# ------------------------------------------------------------------ AJUSTES
+MODULO_CONSULTA = "sintegra"
+CLASSE_CONSULTA = "Sintegra"
+METODO_CONSULTA = "consultar"
+
+# Deixe vazio para o diagnostico descobrir sozinho. Se a descoberta falhar,
+# rode --fontes para ver os candidatos e fixe aqui, ex: "ccc.consultar_uf".
+FONTE = ""
+
+TIMEOUT = 10
+MASCARAR_CNPJ = True
+LARGURA, ALTURA = 860, 620
+
+UFS = ["AC", "AL", "AP", "AM", "BA", "CE", "DF", "ES", "GO", "MA", "MT",
+       "MS", "MG", "PA", "PB", "PR", "PE", "PI", "RJ", "RN", "RS", "RO",
+       "RR", "SC", "SP", "SE", "TO"]
+
+NOMES_DOC = ("cnpj", "ie", "inscricao", "documento", "numero", "doc")
+NOMES_UF = ("uf", "estado", "unidade_federativa", "sigla")
+NOMES_CERT = ("ignor", "ssl", "cert", "verif", "insecure", "validate")
+NOMES_FONTE = ("fonte", "coletor", "fnt")
+SEMENTES_FONTE = ("fonte", "consulta", "buscar", "obter", "coletar", "ccc",
+                  "sintegra", "sefaz")
+
+
+# --------------------------------------------------- store do sistema (SSL)
+# Precisa rodar antes de qualquer requests/urllib3.
+# O Python ja le o store do Windows pelo modulo ssl; o requests nao, porque
+# depende do certifi. Sem truststore, CA brasileira (ICP-Brasil) falha no
+# requests mesmo com a rede boa.
+_TRUSTSTORE = False
+_TRUSTSTORE_ERRO = ""
+try:
+    import truststore
+    truststore.inject_into_ssl()
+    _TRUSTSTORE = True
+except ImportError:
+    _TRUSTSTORE_ERRO = "nao instalado (pip install truststore)"
+except Exception as e:
+    _TRUSTSTORE_ERRO = "%s: %s" % (type(e).__name__, e)
+
+
+# ------------------------------------------------------------------ pastas
+def pasta_base():
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def pasta_dados():
+    d = pasta_base() / "dados"
+    d.mkdir(exist_ok=True)
+    return d
+
+
+# --------------------------------------------------------------------- CNPJ
+def normalizar_cnpj(texto):
+    d = re.sub(r"\D", "", texto or "")
+    if len(d) != 14:
+        raise ValueError("CNPJ precisa ter 14 digitos.")
+    if len(set(d)) == 1:
+        raise ValueError("CNPJ invalido: todos os digitos iguais.")
+
+    def dv(base, pesos):
+        s = sum(int(a) * b for a, b in zip(base, pesos))
+        r = s % 11
+        return "0" if r < 2 else str(11 - r)
+
+    if dv(d[:12], [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]) != d[12]:
+        raise ValueError("CNPJ invalido: 1o digito verificador nao confere.")
+    if dv(d[:13], [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]) != d[13]:
+        raise ValueError("CNPJ invalido: 2o digito verificador nao confere.")
+    return d
+
+
+def formatar_cnpj(d):
+    return "%s.%s.%s/%s-%s" % (d[:2], d[2:5], d[5:8], d[8:12], d[12:])
+
+
+def mascarar(d):
+    if MASCARAR_CNPJ:
+        return "%s.%s.%s/****-%s" % (d[:2], d[2:5], d[5:8], d[12:])
+    return formatar_cnpj(d)
+
+
+# ------------------------------------------------------------------ sessao
+def nova_sessao(ignorar_certificado=False):
+    import requests
+
+    s = requests.Session()
+    s.trust_env = True
+    s.headers["User-Agent"] = "VerificadorIE-diagnostico"
+
+    if ignorar_certificado:
+        s.verify = False
+        try:
+            from urllib3.exceptions import InsecureRequestWarning
+            requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
+        except Exception:
+            pass
+    elif not _TRUSTSTORE:
+        try:
+            import certifi
+            s.verify = certifi.where()
+        except Exception:
+            pass
+    return s
+
+
+# ------------------------------------------------------------------- hosts
+def arquivo_hosts():
+    return pasta_dados() / "hosts_rede.txt"
+
+
+def hosts_salvos():
+    arq = arquivo_hosts()
+    if not arq.exists():
+        return []
+    try:
+        texto = arq.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return [l.strip() for l in texto.splitlines()
+            if l.strip() and not l.strip().startswith("#")]
+
+
+def salvar_hosts(hosts):
+    try:
+        arq = arquivo_hosts()
+        atuais = hosts_salvos()
+        novos = [h for h in hosts if h and h not in atuais]
+        if not novos:
+            return
+        with open(arq, "a", encoding="utf-8") as f:
+            if arq.stat().st_size == 0:
+                f.write("# hosts testados pelo diagnostico de rede\n")
+            for h in novos:
+                f.write(h + "\n")
+    except Exception:
+        pass
+
+
+def hosts_do_projeto(pasta):
+    hosts = set()
+    for arq in Path(pasta).glob("*.py"):
+        if arq.name == "diagnostico.py":
+            continue
+        try:
+            texto = arq.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for url in re.findall(r"https?://[^\s\"'\)<>\]\}]+", texto):
+            host = re.sub(r"^https?://", "", url)
+            host = host.split("/")[0].split(":")[0].strip(".,;")
+            if host and "localhost" not in host and "127.0.0.1" not in host:
+                hosts.add(host)
+    hosts.update(hosts_salvos())
+    return sorted(hosts)
+
+
+def _proxy_do_windows():
+    try:
+        import winreg
+        chave = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        if not winreg.QueryValueEx(chave, "ProxyEnable")[0]:
+            return None
+        return winreg.QueryValueEx(chave, "ProxyServer")[0]
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------------ testes
+def testar_dns(host):
+    try:
+        return {"ip": socket.gethostbyname(host)}
+    except OSError as e:
+        return {"falha": "DNS nao resolveu (%s)" % (e.strerror or e)}
+
+
+def testar_tcp(host, porta=443):
+    try:
+        with socket.create_connection((host, porta), timeout=TIMEOUT):
+            return {"ok": True}
+    except OSError as e:
+        return {"falha": "porta %d nao respondeu (%s)" % (porta, e.strerror or e)}
+
+
+def testar_tls(host):
+    try:
+        with socket.create_connection((host, 443), timeout=TIMEOUT) as sock:
+            ctx = ssl.create_default_context()
+            with ctx.wrap_socket(sock, server_hostname=host) as ss:
+                cert = ss.getpeercert() or {}
+                emissor = dict(x[0] for x in cert.get("issuer", ()))
+                return {"tls": ss.version(),
+                        "emissor": emissor.get("organizationName", "desconhecido"),
+                        "ate": cert.get("notAfter", "?")}
+    except ssl.SSLCertVerificationError as e:
+        return {"falha": "certificado nao confiavel: %s" % e.verify_message}
+    except ssl.SSLError as e:
+        return {"falha": "TLS recusado: %s" % e}
+    except OSError as e:
+        return {"falha": "TLS falhou (%s)" % (e.strerror or e)}
+
+
+def _http_urllib(url):
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url, timeout=TIMEOUT) as r:
+            return {"http": r.status, "certificado": "validado"}
+    except Exception as e:
+        return {"falha": "%s: %s" % (type(e).__name__, str(e)[:150])}
+
+
+def testar_http(host):
+    """GET real. Separa CA ausente de interceptacao de verdade."""
+    url = "https://%s/" % host
+    try:
+        import requests
+    except ImportError:
+        return _http_urllib(url)
+
+    try:
+        r = nova_sessao().get(url, timeout=TIMEOUT)
+        via = "store do Windows (truststore)" if _TRUSTSTORE else "certifi"
+        return {"http": r.status_code, "certificado": "validado via " + via}
+    except requests.exceptions.ProxyError as e:
+        return {"falha": "proxy recusou: %s" % str(e)[:150]}
+    except requests.exceptions.Timeout:
+        return {"falha": "timeout no HTTP (%ds)" % TIMEOUT}
+    except Exception as e:
+        texto = str(e)
+        if "SSL" not in texto and "certificate" not in texto.lower():
+            return {"falha": "%s: %s" % (type(e).__name__, texto[:150])}
+
+    try:
+        nova_sessao(ignorar_certificado=True).get(url, timeout=TIMEOUT)
+    except Exception:
+        return {"falha": "nao respondeu nem sem verificacao - nao e o certificado"}
+
+    try:
+        with socket.create_connection((host, 443), timeout=TIMEOUT) as sock:
+            ctx = ssl.create_default_context()
+            ctx.wrap_socket(sock, server_hostname=host)
+        windows_confia = True
+    except Exception:
+        windows_confia = False
+
+    if windows_confia:
+        dica = ("truststore ativo - reinicie o terminal" if _TRUSTSTORE
+                else "corrija com: pip install truststore")
+        return {"falha": "CA AUSENTE NO CERTIFI: o store do Windows confia nesta "
+                         "cadeia, o certifi nao. NAO e interceptacao. " + dica}
+    return {"falha": "CERTIFICADO INTERCEPTADO: o Windows tambem rejeita. Proxy de "
+                     "inspecao TLS ou CA fora do store do sistema."}
+
+
+def testar_host(host, log):
+    log("== %s" % host)
+
+    r = testar_dns(host)
+    if "falha" in r:
+        log("   DNS      FALHOU - %s" % r["falha"])
+        log("            VPN desconectada, ou o host so existe na rede interna.")
+        return False
+    log("   DNS      %s" % r["ip"])
+
+    r = testar_tcp(host)
+    if "falha" in r:
+        log("   TCP 443  FALHOU - %s" % r["falha"])
+        log("            Firewall ou proxy corporativo. Precisa liberacao de TI.")
+        return False
+    log("   TCP 443  ok")
+
+    r = testar_tls(host)
+    if "falha" in r:
+        log("   TLS      FALHOU - %s" % r["falha"])
+    else:
+        log("   TLS      %s | ate %s | emissor %s"
+            % (r["tls"], r["ate"], r["emissor"]))
+
+    r = testar_http(host)
+    if "falha" in r:
+        log("   HTTP     FALHOU - %s" % r["falha"])
+        return False
+    log("   HTTP     %s - respondeu (%s)" % (r["http"], r["certificado"]))
+    return True
+
+
+# ------------------------------------------------------------------- fonte
+def _modulos_do_projeto():
+    nomes = []
+    for arq in sorted(pasta_base().glob("*.py")):
+        if arq.name in ("diagnostico.py", "painel.py"):
+            continue
+        nomes.append(arq.stem)
+    return nomes
+
+
+def _parece_fonte(obj):
+    """Callable que aceita exatamente 2 argumentos e devolve algo."""
+    if not callable(obj) or inspect.isclass(obj):
+        return False
+    try:
+        params = [p for n, p in inspect.signature(obj).parameters.items()
+                  if n not in ("self", "cls")
+                  and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)]
+    except (ValueError, TypeError):
+        return False
+    return len(params) == 2 and all(p.default is p.empty for p in params)
+
+
+def candidatos_fonte():
+    achados = []
+    for nome_mod in _modulos_do_projeto():
+        if not any(t in nome_mod.lower() for t in SEMENTES_FONTE):
+            continue
+        try:
+            mod = importlib.import_module(nome_mod)
+        except Exception:
+            continue
+        for nome in dir(mod):
+            if nome.startswith("_"):
+                continue
+            obj = getattr(mod, nome)
+            if not _parece_fonte(obj):
+                continue
+            if not any(t in nome.lower() for t in SEMENTES_FONTE):
+                continue
+            achados.append(("%s.%s" % (nome_mod, nome), obj))
+    return achados
+
+
+def obter_fonte(especificada=""):
+    escolha = (especificada or FONTE or "").strip()
+    if escolha:
+        mod_nome, _, fn_nome = escolha.partition(":")
+        if not fn_nome:
+            mod_nome, _, fn_nome = escolha.rpartition(".")
+        try:
+            mod = importlib.import_module(mod_nome)
+            return getattr(mod, fn_nome), escolha
+        except Exception as e:
+            return None, "nao carregou %s (%s: %s)" % (escolha, type(e).__name__, e)
+
+    achados = candidatos_fonte()
+    if not achados:
+        return None, ("nenhuma fonte (uf, cnpj) encontrada. rode --fontes e fixe "
+                      "FONTE no topo do diagnostico.py")
+    return achados[0][1], achados[0][0]
+
+
+# ----------------------------------------------------------------- consulta
+def _kwargs_da_assinatura(funcao, cnpj, uf, ignorar, fonte):
+    try:
+        params = inspect.signature(funcao).parameters
+    except (ValueError, TypeError):
+        return None, []
+
+    kwargs, faltando, tem_doc = {}, [], False
+    for nome, p in params.items():
+        if nome in ("self", "cls"):
+            continue
+        if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
+            continue
+
+        baixo = nome.lower()
+        eh_caminho = any(t in baixo for t in ("path", "arquivo", "caminho", "pem"))
+
+        if any(n in baixo for n in NOMES_DOC):
+            kwargs[nome] = cnpj
+            tem_doc = True
+        elif any(n in baixo for n in NOMES_UF):
+            kwargs[nome] = uf
+        elif any(n in baixo for n in NOMES_FONTE):
+            if fonte is None:
+                faltando.append(nome)
+            else:
+                kwargs[nome] = fonte
+        elif "cache" in baixo:
+            kwargs[nome] = False
+        elif not eh_caminho and any(t in baixo for t in NOMES_CERT):
+            kwargs[nome] = ignorar
+        elif p.default is p.empty:
+            faltando.append(nome)
+
+    return (kwargs if tem_doc or "fonte" in str(kwargs.keys()) else kwargs), faltando
+
+
+def _criar_instancia(classe, cnpj, uf, ignorar_certificado, fonte):
+    nome = classe.__name__
+
+    if fonte is not None:
+        for kw in ({}, {"fonte": fonte, "usar_cache": False},
+                   {"fonte": fonte}):
+            try:
+                return classe(**kw), None
+            except TypeError:
+                continue
+            except Exception as e:
+                return None, "%s() falhou: %s: %s" % (nome, type(e).__name__, e)
+
+    kwargs, faltando = _kwargs_da_assinatura(
+        classe.__init__, cnpj, uf, ignorar_certificado, fonte)
+
+    if faltando:
+        return None, ("%s.__init__ exige: %s - informe a fonte com --fonte "
+                      "modulo:funcao" % (nome, ", ".join(faltando)))
+
+    if kwargs:
+        try:
+            return classe(**kwargs), None
+        except Exception as e:
+            return None, "%s(%s) falhou: %s: %s" % (
+                nome, ", ".join(kwargs), type(e).__name__, e)
+
+    return None, "nao consegui instanciar %s" % nome
+
+
+def _resumo(res):
+    campos = ("uf", "cnpj", "status", "ie", "razao", "endereco", "numero",
+              "complemento", "bairro", "municipio", "cep")
+    partes = []
+    for c in campos:
+        v = getattr(res, c, None)
+        if v not in (None, ""):
+            partes.append("%s=%s" % (c, v))
+    if partes:
+        return " | ".join(partes)
+    return str(res)[:500]
+
+
+def consultar_pelo_codigo(cnpj, uf, ignorar_certificado=False, escolha_fonte=""):
+    if ignorar_certificado and not _TRUSTSTORE:
+        ssl._create_default_https_context = ssl._create_unverified_context
+
+    try:
+        mod = importlib.import_module(MODULO_CONSULTA)
+    except Exception as e:
+        return "nao importou %s: %s: %s" % (
+            MODULO_CONSULTA, type(e).__name__, e), False
+
+    classe = getattr(mod, CLASSE_CONSULTA, None)
+    if classe is None:
+        disponiveis = [n for n in dir(mod) if n[:1].isupper()]
+        return ("%s nao existe em %s.py. Classes: %s"
+                % (CLASSE_CONSULTA, MODULO_CONSULTA,
+                   ", ".join(disponiveis) or "nenhuma")), False
+
+    fonte, descricao = obter_fonte(escolha_fonte)
+    if fonte is None:
+        return descricao, False
+
+    inst, erro = _criar_instancia(classe, cnpj, uf, ignorar_certificado, fonte)
+    if inst is None:
+        return erro, False
+
+    metodo = getattr(inst, METODO_CONSULTA, None)
+    if not callable(metodo):
+        publicos = [n for n in dir(inst)
+                    if not n.startswith("_") and callable(getattr(inst, n))]
+        return ("metodo %s nao existe. Metodos: %s"
+                % (METODO_CONSULTA, ", ".join(publicos[:12]) or "nenhum")), False
+
+    kwargs, faltando = _kwargs_da_assinatura(
+        metodo, cnpj, uf, ignorar_certificado, fonte)
+
+    if faltando:
+        return "%s.%s exige: %s" % (CLASSE_CONSULTA, METODO_CONSULTA,
+                                    ", ".join(faltando)), False
+
+    try:
+        res = metodo(**kwargs) if kwargs else metodo(uf, cnpj)
+        return "fonte: %s\n   respondeu -> %s" % (descricao, _resumo(res)), True
+    except Exception as e:
+        return ("fonte: %s\n   erro na consulta: %s: %s"
+                % (descricao, type(e).__name__, e)), False
+
+
+# ---------------------------------------------------------------------- log
+def gravar_log(texto):
+    try:
+        caminho = pasta_dados() / "rede.log"
+        with open(caminho, "a", encoding="utf-8") as f:
+            f.write("\n" + "=" * 60 + "\n")
+            f.write("%s\n" % datetime.now().strftime("%d/%m/%Y %H:%M:%S"))
+            f.write(texto + "\n")
+        return str(caminho)
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------------- janela
+class JanelaDiagnostico(tk.Toplevel):
+    def __init__(self, pai=None):
+        super().__init__(pai)
+        self.title("Diagnostico de rede por CNPJ")
+        self.geometry("%dx%d" % (LARGURA, ALTURA))
+        self.minsize(720, 480)
+        self.fila = queue.Queue()
+        self.linhas = []
+        self._montar()
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.after(60, self._posicionar)
+        self.after(120, self._drenar)
+
+    def _posicionar(self):
+        try:
+            self.update_idletasks()
+            if self.master is not None and self.master.winfo_viewable():
+                x = self.master.winfo_rootx() + (self.master.winfo_width() - LARGURA) // 2
+                y = self.master.winfo_rooty() + (self.master.winfo_height() - ALTURA) // 2
+            else:
+                raise RuntimeError
+        except Exception:
+            x = (self.winfo_screenwidth() - LARGURA) // 2
+            y = (self.winfo_screenheight() - ALTURA) // 2
+        self.geometry("%dx%d+%d+%d" % (LARGURA, ALTURA, max(0, x), max(0, y)))
+
+    def _montar(self):
+        topo = ttk.Frame(self, padding=10)
+        topo.pack(fill="x")
+
+        ttk.Label(topo, text="CNPJ").grid(row=0, column=0, sticky="w")
+        self.entrada = ttk.Entry(topo, width=20)
+        self.entrada.grid(row=0, column=1, padx=(6, 12))
+        self.entrada.bind("<Return>", lambda _e: self.iniciar())
+
+        ttk.Label(topo, text="UF").grid(row=0, column=2, sticky="w")
+        self.uf = ttk.Combobox(topo, values=UFS, width=4, state="readonly")
+        self.uf.set("SP")
+        self.uf.grid(row=0, column=3, padx=(6, 12))
+
+        self.btn_colar = ttk.Button(topo, text="Colar", width=8, command=self.colar)
+        self.btn_colar.grid(row=0, column=4, padx=(0, 6))
+
+        self.btn_testar = ttk.Button(topo, text="Testar", width=10, command=self.iniciar)
+        self.btn_testar.grid(row=0, column=5)
+
+        ttk.Label(topo, text="Fonte").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.fonte = ttk.Entry(topo, width=30)
+        self.fonte.grid(row=1, column=1, columnspan=4, padx=(6, 12),
+                        pady=(8, 0), sticky="we")
+
+        self.btn_copiar = ttk.Button(topo, text="Copiar", width=10, command=self.copiar)
+        self.btn_copiar.grid(row=1, column=5, pady=(8, 0))
+
+        ttk.Label(topo, text="Host extra").grid(row=2, column=0, sticky="w", pady=(8, 0))
+        self.extra = ttk.Entry(topo, width=42)
+        self.extra.grid(row=2, column=1, columnspan=4, padx=(6, 12),
+                        pady=(8, 0), sticky="we")
+
+        self.ignorar = tk.BooleanVar(value=False)
+        ttk.Checkbutton(topo, text="ignorar certificado",
+                        variable=self.ignorar).grid(row=3, column=1, columnspan=4,
+                                                    sticky="w", pady=(8, 0))
+
+        self.status = ttk.Label(self, text="informe um CNPJ e clique em Testar",
+                                padding=(10, 4, 10, 6))
+        self.status.pack(fill="x")
+
+        quadro = ttk.Frame(self, padding=(10, 0, 10, 10))
+        quadro.pack(fill="both", expand=True)
+        self.saida = tk.Text(quadro, wrap="word", font=("Consolas", 9))
+        rolagem = ttk.Scrollbar(quadro, command=self.saida.yview)
+        self.saida.configure(yscrollcommand=rolagem.set)
+        self.saida.pack(side="left", fill="both", expand=True)
+        rolagem.pack(side="right", fill="y")
+
+    def log(self, texto):
+        self.fila.put(str(texto))
+
+    def colar(self):
+        try:
+            self.entrada.delete(0, "end")
+            self.entrada.insert(0, self.clipboard_get().strip())
+            self.status.configure(text="CNPJ colado - clique em Testar")
+        except tk.TclError:
+            self.status.configure(text="nao havia texto na area de transferencia")
+
+    def copiar(self):
+        texto = self.saida.get("1.0", "end").strip()
+        if not texto:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(texto)
+        self.status.configure(text="resultado copiado")
+
+    def _drenar(self):
+        try:
+            while True:
+                item = self.fila.get_nowait()
+                if isinstance(item, tuple):
+                    if item[0] == "fim":
+                        self.btn_testar.configure(state="normal")
+                        self.btn_colar.configure(state="normal")
+                        self.status.configure(text=item[1])
+                    continue
+                self.linhas.append(item)
+                self.saida.insert("end", item + "\n")
+                self.saida.see("end")
+        except queue.Empty:
+            pass
+        self.after(120, self._drenar)
+
+    def iniciar(self):
+        try:
+            cnpj = normalizar_cnpj(self.entrada.get())
+        except ValueError as e:
+            self.status.configure(text=str(e))
+            return
+
+        uf = (self.uf.get() or "SP").strip().upper()
+        self.btn_testar.configure(state="disabled")
+        self.btn_colar.configure(state="disabled")
+        self.saida.delete("1.0", "end")
+        self.linhas = []
+        self.status.configure(text="testando... aguarde")
+
+        threading.Thread(target=self._rodar,
+                         args=(cnpj, uf, self.extra.get().strip(),
+                               self.ignorar.get(), self.fonte.get().strip()),
+                         daemon=True).start()
+
+    def _rodar(self, cnpj, uf, extra, ignorar_certificado, escolha_fonte):
+        falhou = False
+        try:
+            if extra:
+                salvar_hosts([h for h in re.split(r"[,\s]+", extra) if h])
+
+            self.log("CNPJ " + mascarar(cnpj) + "   UF " + uf)
+            self.log("pasta " + str(pasta_base()))
+            self.log("")
+
+            self.log("== ambiente")
+            self.log("   ssl               " + ("store do Windows (truststore)"
+                                                if _TRUSTSTORE
+                                                else "certifi (%s)" % _TRUSTSTORE_ERRO))
+            self.log("   python            " + sys.executable)
+            proxy = _proxy_do_windows()
+            self.log("   proxy do Windows  " + (str(proxy) if proxy else "nenhum"))
+            for var in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
+                self.log("   %-17s %s" % (var, os.environ.get(var, "-")))
+            self.log("")
+
+            hosts = hosts_do_projeto(pasta_base())
+            if not hosts:
+                self.log("nenhum host conhecido - use o campo Host extra.")
+                falhou = True
+            for host in hosts:
+                if not testar_host(host, self.log):
+                    falhou = True
+
+            self.log("")
+            self.log("== consulta pelo proprio codigo")
+            resultado, ok = consultar_pelo_codigo(cnpj, uf, ignorar_certificado,
+                                                  escolha_fonte)
+            self.log("   " + resultado)
+            if not ok:
+                falhou = True
+
+        except Exception as e:
+            falhou = True
+            self.log("ERRO: %s" % e)
+            self.log(traceback.format_exc())
+        finally:
+            caminho = gravar_log("\n".join(self.linhas))
+            if caminho:
+                self.log("")
+                self.log("log salvo em " + caminho)
+            self.fila.put(("fim", "concluido COM FALHAS" if falhou
+                           else "concluido sem falhas"))
+
+
+def abrir_diagnostico(pai=None):
+    j = JanelaDiagnostico(pai)
+    if pai is not None:
+        j.transient(pai)
+        j.attributes("-topmost", True)
+        j.after(600, lambda: j.attributes("-topmost", False))
+    j.lift()
+    j.focus_force()
+    return j
+
+
+def rodar_standalone():
+    raiz = tk.Tk()
+    raiz.withdraw()
+    janela = abrir_diagnostico(None)
+    janela.protocol("WM_DELETE_WINDOW", raiz.destroy)
+    raiz.mainloop()
+
+
+# ------------------------------------------------------------------ console
+def _lista_fontes():
+    achados = candidatos_fonte()
+    if not achados:
+        print("nenhuma fonte (uf, cnpj) encontrada nos modulos do projeto.")
+        print("verifique se a funcao que consulta a SEFAZ recebe exatamente 2 "
+              "parametros nomeados (uf, cnpj).")
+        return
+    print("fontes candidatas (a primeira e usada por padrao):\n")
+    for nome, obj in achados:
+        try:
+            assinatura = str(inspect.signature(obj))
+        except (ValueError, TypeError):
+            assinatura = "(?)"
+        print("  %-40s %s" % (nome, assinatura))
+    print("\npara fixar, edite FONTE no topo do diagnostico.py ou use --fonte")
+
+
+def _cli():
+    escolha_fonte = ""
+    hosts_arg = []
+    for i, a in enumerate(sys.argv):
+        if a == "--fonte" and i + 1 < len(sys.argv):
+            escolha_fonte = sys.argv[i + 1]
+        if a == "--host" and i + 1 < len(sys.argv):
+            hosts_arg.append(sys.argv[i + 1])
+
+    if hosts_arg:
+        salvar_hosts(hosts_arg)
+        print("hosts salvos: %s\n" % ", ".join(hosts_arg))
+
+    posicionais = [a for a in sys.argv[2:] if not a.startswith("--")]
+    for a in (escolha_fonte,) + tuple(hosts_arg):
+        if a and a in posicionais:
+            posicionais.remove(a)
+
+    if posicionais:
+        cnpj = normalizar_cnpj(posicionais[0])
+        uf = posicionais[1].strip().upper() if len(posicionais) > 1 else "SP"
+    else:
+        cnpj = normalizar_cnpj(input("CNPJ: "))
+        uf = (input("UF: ") or "SP").strip().upper()
+
+    print("CNPJ %s  UF %s" % (mascarar(cnpj), uf))
+    print("ssl: %s" % ("store do Windows (truststore)" if _TRUSTSTORE
+                       else "certifi (%s)" % _TRUSTSTORE_ERRO))
+    print("python: %s\n" % sys.executable)
+
+    for host in hosts_do_projeto(pasta_base()):
+        testar_host(host, lambda t: print(t))
+
+    print("\nconsulta:")
+    msg, _ = consultar_pelo_codigo(cnpj, uf, False, escolha_fonte)
+    print("   " + msg)
+
+
+if __name__ == "__main__":
+    if "--fontes" in sys.argv:
+        _lista_fontes()
+    elif "--cli" in sys.argv:
+        _cli()
+    else:
+        rodar_standalone()
+'@
+
+Set-Content -Path ".\diagnostico.py" -Value $novo -Encoding UTF8
+Write-Host "  reescrito (backup: diagnostico.py.bak)"
+
+Write-Host "== 3/4 patch SSL no painel.py" -ForegroundColor Cyan
+$arq = ".\painel.py"
+$ini = "# >>> ssl-sistema"
+$jaTem = @(Get-Content $arq | Where-Object { $_ -like "*$ini*" }).Count -gt 0
+
+if ($jaTem) {
+    Write-Host "  bloco ja presente - pulando"
+} else {
+    Copy-Item $arq "$arq.bak" -Force
+    $linhas = Get-Content $arq
+    $novoPainel = New-Object System.Collections.Generic.List[string]
+    $bloco = @(
+        $ini,
+        '# requests pelo store do Windows. Sem isto, CA brasileira (ICP-Brasil)',
+        '# falha no HTTPS mesmo com a rede funcionando.',
+        'try:',
+        '    import truststore as _truststore',
+        '    _truststore.inject_into_ssl()',
+        'except Exception:',
+        '    pass',
+        '# <<< ssl-sistema'
+    )
+    $inseriu = $false
+    foreach ($l in $linhas) {
+        if (-not $inseriu -and $l -match '^\s*(import|from)\s') {
+            $bloco | ForEach-Object { $novoPainel.Add($_) }
+            $novoPainel.Add("")
+            $inseriu = $true
+        }
+        $novoPainel.Add($l)
+    }
+    if (-not $inseriu) { Write-Host "  nao achei import - abortado" -ForegroundColor Red; exit 1 }
+    Set-Content -Path $arq -Value $novoPainel -Encoding UTF8
+    Write-Host "  bloco inserido no topo (backup: painel.py.bak)"
+}
+
+Write-Host "== 4/4 validando" -ForegroundColor Cyan
+& $py -m py_compile ".\diagnostico.py"
+if ($LASTEXITCODE -eq 0) { Write-Host "  diagnostico.py ok" -ForegroundColor Green }
+else { Write-Host "  diagnostico.py COM ERRO" -ForegroundColor Red }
+& $py -m py_compile ".\painel.py"
+if ($LASTEXITCODE -eq 0) { Write-Host "  painel.py ok" -ForegroundColor Green }
+else { Write-Host "  painel.py COM ERRO" -ForegroundColor Red }
+
+Write-Host ""
+Write-Host "proximo passo:" -ForegroundColor Cyan
+Write-Host "  $py diagnostico.py --fontes"
