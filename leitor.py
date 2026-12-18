@@ -1,26 +1,32 @@
 """Le apenas CNPJ, I.E. e UF dos blocos da tela Consulta CT-e.
-
 Somente leitura: nao clica em 'Editar Dados', nao escreve, nao salva.
 
-Regras de leitura:
+Regras de leitura (mantidas):
   * a janela e reaproveitada entre leituras; o indice de controles NUNCA e
     reaproveitado entre registros. O Cadastro recria os Edit ao trocar de
     CT-e e um wrapper antigo devolve o valor de quando foi capturado.
   * uma varredura por ler_blocos, em vez de uma por campo ausente.
-  * cada campo so e aceito quando as leituras concordam. Se nao houver
-    maioria, volta vazio - e vazio o corretor.py trata como "sem I.E.".
-  * a janela em foco precisa expor metade dos auto_id do mapa. Sem isso a
-    aba de consulta (11 Edit, zero acertos) seria aceita e a leitura
-    voltaria vazia sem avisar.
+  * cada campo so e aceito quando as leituras concordam, conforme a politica
+    de conferencia escolhida. Sem maioria, volta vazio.
+  * a janela em foco precisa expor metade dos auto_id do mapa.
 
-Fatos da tela, confirmados pelo mapeamento:
-  * o top-level do Cadastro.exe tem titulo vazio; 'Consulta CT-e' e janela
-    MDI. A janela certa e escolhida pelo conteudo, nunca pelo titulo.
-  * os 40 auto_id do mapa.json existem e apontam para os campos certos.
-  * expedidor e recebedor exibem o rotulo dentro do Edit ('CEP', 'I.E'...).
+Otimizacoes:
+  * self._ausentes memoriza os campos que NAO existem na tela. Antes, cada um
+    deles disparava uma varredura completa nova: com expedidor e recebedor
+    vazios eram 6 varreduras por leitura. Agora e zero.
+  * controle recem-varrido nao paga exists(): o indice e refeito a cada
+    ler_blocos, entao o wrapper acabou de nascer. _vivo fica so para o que
+    sobrou de uma passada anterior.
+  * politica de conferencia: 'todos' (padrao) le duas vezes cada campo,
+    'minima' confirma so CNPJ e I.E., 'nenhuma' le uma vez.
+  * _melhor_janela descreve na propria mensagem de erro o que cada janela do
+    Cadastro expoe: quantos Edit e quais auto_id.
+  * conectar() mede e relata cada etapa quando recebe avisar=. Sem isso, um
+    "conectar 4.08s" no painel nao distingue reconexao de varredura de foco.
 """
 
 import json
+import time
 import unicodedata
 from pathlib import Path
 
@@ -29,6 +35,12 @@ from pywinauto import Application
 MAPA = Path("mapa.json")
 TIMEOUT_CONEXAO = 8
 CAMPOS = ("cnpj", "ie", "uf")
+POLITICAS = ("todos", "minima", "nenhuma")
+CRITICOS = ("cnpj", "ie")
+
+# quantas janelas e quantos auto_id cabem na mensagem de erro
+JANELAS_NA_MENSAGEM = 4
+IDS_NA_MENSAGEM = 6
 
 ROTULOS = {
     "CEP",
@@ -63,20 +75,29 @@ def limpar_rotulo(valor):
 
 
 class Leitor:
-    def __init__(self, caminho_mapa=MAPA):
+    def __init__(self, caminho_mapa=MAPA, conferencia="todos"):
         dados = json.loads(Path(caminho_mapa).read_text(encoding="utf-8"))
         self.processo = dados.get("processo", "")
         self.campos = dados.get("campos") or dados.get("blocos") or {}
         self.janela = None
         self._indice = {}
+        self._confiaveis = set()
+        self._ausentes = set()
         self._pid = None
         self.leituras = 0
         self.divergencias_de_leitura = 0
         self.acertos_do_mapa = 0
         self.total_de_campos = 0
+        self.conferencia = conferencia if conferencia in POLITICAS else "todos"
+        # auto_id -> nome do campo, para a politica de conferencia
+        self._campo_de = {}
+        for dados_papel in self.campos.values():
+            if isinstance(dados_papel, dict):
+                for campo, auto_id in dados_papel.items():
+                    if auto_id:
+                        self._campo_de[auto_id] = campo
 
     # ------------------------------------------------------- conexao --
-
     def processo_rodando(self):
         if not self.processo:
             return False
@@ -90,7 +111,6 @@ class Leitor:
             except Exception:
                 pass
             self._pid = None
-
         alvo = self.processo.lower()
         for p in psutil.process_iter(["name", "pid"]):
             nome = (p.info.get("name") or "").lower()
@@ -110,42 +130,75 @@ class Leitor:
         """Escolhe a janela que expoe os campos do mapa.
 
         Exige metade dos auto_id esperados. Com 40 esperados, o minimo e 20:
-        a aba de consulta, com 11 Edit e zero acertos, deixa de ser aceita e
+        a aba de consulta, com 12 Edit e zero acertos, deixa de ser aceita e
         o operador recebe erro explicito em vez de retrato vazio.
         """
         esperados = self._todos_auto_ids()
         minimo = max(1, len(esperados) // 2)
         melhor, melhor_chave = None, (-1, -1)
+        vistoriadas = []
 
         for janela in app.windows():
+            try:
+                titulo = janela.window_text()
+            except Exception:
+                titulo = "?"
             try:
                 ids = {
                     getattr(c.element_info, "automation_id", "") or ""
                     for c in janela.descendants(control_type="Edit")
                 }
-            except Exception:
+            except Exception as exc:
+                vistoriadas.append((titulo, -1, ["<erro ao varrer: %s>" % exc]))
                 continue
+            limpos = sorted(i for i in ids if i)
             chave = (len(esperados & ids), len(ids))
+            vistoriadas.append((titulo, len(ids), limpos[:IDS_NA_MENSAGEM]))
             if chave > melhor_chave:
                 melhor, melhor_chave = janela, chave
 
         if melhor is None or melhor_chave[0] < minimo:
             raise RuntimeError(
                 "a janela do %s nao parece ser a Consulta CT-e: %d de %d "
-                "campos do mapa encontrados. Abra o CT-e na tela Consulta CT-e."
-                % (self.processo, melhor_chave[0], len(esperados))
+                "campos do mapa encontrados. Visto: %s. Abra o CT-e na tela "
+                "Consulta CT-e."
+                % (
+                    self.processo,
+                    melhor_chave[0],
+                    len(esperados),
+                    self._resumo_janelas(vistoriadas),
+                )
             )
-
         self.acertos_do_mapa = melhor_chave[0]
         self.total_de_campos = melhor_chave[1]
         return melhor
 
-    def conectar(self, atualizar=False):
+    def _resumo_janelas(self, vistoriadas):
+        """Uma linha por janela, curta o bastante para caber num dialogo."""
+        if not vistoriadas:
+            return "nenhuma janela encontrada"
+        partes = []
+        for titulo, total, ids in vistoriadas[:JANELAS_NA_MENSAGEM]:
+            if total < 0:
+                partes.append("%r: %s" % (titulo, ids[0]))
+                continue
+            partes.append(
+                "%r com %d Edit: %s" % (titulo, total, ", ".join(ids) or "sem id")
+            )
+        if len(vistoriadas) > JANELAS_NA_MENSAGEM:
+            partes.append("+%d janela(s)" % (len(vistoriadas) - JANELAS_NA_MENSAGEM))
+        return " | ".join(partes)
+
+    def conectar(self, atualizar=False, avisar=None):
         """Garante a janela e descarta o indice de controles.
 
         A janela pode ser reaproveitada entre registros. O indice, nunca:
         o Cadastro recria os Edit ao trocar de CT-e, e um wrapper antigo
         devolve o valor do momento em que foi capturado.
+
+        Com avisar=, relata qual caminho foi tomado e quebra o tempo em
+        connect, _melhor_janela e set_focus. Sem isso, um "conectar 4.08s"
+        no painel nao distingue reconexao de varredura de foco.
         """
         if not self.processo:
             raise RuntimeError("mapa.json sem a chave 'processo'")
@@ -154,27 +207,49 @@ class Leitor:
             try:
                 if self.janela.exists(timeout=0.2):
                     self._indice = {}
+                    self._confiaveis = set()
+                    self._ausentes = set()
+                    if avisar:
+                        avisar("conectar: janela reaproveitada")
                     return self.janela
-            except Exception:
-                pass
+                motivo = "a janela nao existe mais"
+            except Exception as exc:
+                motivo = "exists() levantou %s" % type(exc).__name__
+        elif atualizar:
+            motivo = "atualizar=True"
+        else:
+            motivo = "sem janela em memoria"
 
         self.janela = None
         self._indice = {}
-
+        self._confiaveis = set()
+        self._ausentes = set()
         if not self.processo_rodando():
             raise RuntimeError("%s nao esta rodando nesta maquina." % self.processo)
 
+        t0 = time.perf_counter()
         app = Application(backend="uia").connect(
             path=self.processo, timeout=TIMEOUT_CONEXAO
         )
+        t_connect = time.perf_counter() - t0
 
+        t0 = time.perf_counter()
         self.janela = self._melhor_janela(app)
+        t_melhor = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
         try:
             self.janela.set_focus()
         except Exception:
             pass
+        t_focus = time.perf_counter() - t0
 
-        self._indice = {}
+        if avisar:
+            avisar(
+                "conectar: RECONECTOU (%s) | connect %.2fs | "
+                "melhor_janela %.2fs | set_focus %.2fs"
+                % (motivo, t_connect, t_melhor, t_focus)
+            )
         return self.janela
 
     def realinhar(self):
@@ -184,15 +259,18 @@ class Leitor:
         )
         self.janela = self._melhor_janela(app)
         self._indice = {}
+        self._confiaveis = set()
+        self._ausentes = set()
         return self.janela
 
     def esquecer(self):
         """Descarta janela e indice. Use ao trocar de CT-e."""
         self.janela = None
         self._indice = {}
+        self._confiaveis = set()
+        self._ausentes = set()
 
     # --------------------------------------------------------- indice --
-
     def _indexar(self, procurados=None):
         """Uma passada so, substituindo o indice. Para cedo quando achou tudo."""
         procurados = set(procurados or ())
@@ -207,8 +285,9 @@ class Leitor:
                     break
         except Exception as exc:
             raise RuntimeError("nao consegui varrer os campos: %s" % exc)
-
         self._indice = indice
+        # o que acabou de ser varrido e fresco: nao precisa de exists()
+        self._confiaveis = set(indice)
         return indice
 
     def _vivo(self, controle, auto_id):
@@ -226,16 +305,18 @@ class Leitor:
 
     def _controle(self, auto_id):
         """Devolve um controle vivo; descarta wrapper de arvore anterior."""
+        if auto_id in self._ausentes:
+            raise RuntimeError("campo %s nao esta na tela agora" % auto_id)
         controle = self._indice.get(auto_id)
-        if controle is not None and not self._vivo(controle, auto_id):
-            self._indice.pop(auto_id, None)
-            controle = None
-
+        if controle is not None and auto_id not in self._confiaveis:
+            if not self._vivo(controle, auto_id):
+                self._indice.pop(auto_id, None)
+                controle = None
         if controle is None:
             self._indexar({auto_id})
             controle = self._indice.get(auto_id)
-
         if controle is None:
+            self._ausentes.add(auto_id)
             raise RuntimeError("campo %s nao esta na tela agora" % auto_id)
         return controle
 
@@ -244,11 +325,9 @@ class Leitor:
             valor = controle.get_value()
         except Exception:
             valor = None
-
         limpo = limpar_rotulo(valor)
         if limpo:
             return limpo
-
         try:
             return limpar_rotulo(controle.window_text())
         except Exception:
@@ -261,34 +340,39 @@ class Leitor:
             controle = self._controle(auto_id)
         except RuntimeError:
             return ""
-
         try:
             return self._ler(controle)
         except Exception:
             try:
                 self._indice.pop(auto_id, None)
+                self._confiaveis.discard(auto_id)
                 return self._ler(self._controle(auto_id))
             except Exception:
                 return ""
 
-    def _valor(self, auto_id, conferir=True):
+    def _confere(self, auto_id):
+        """A politica decide se vale pagar a segunda leitura."""
+        if self.conferencia == "nenhuma":
+            return False
+        if self.conferencia == "minima":
+            return self._campo_de.get(auto_id, "") in CRITICOS
+        return True
+
+    def _valor(self, auto_id):
         """Aceita o valor so quando as leituras concordam.
 
         Duas leituras iguais bastam. Se divergirem, uma terceira decide por
         maioria. Sem maioria, devolve vazio.
         """
         primeiro = self._valor_bruto(auto_id)
-        if not primeiro or not conferir:
+        if not primeiro or not self._confere(auto_id):
             return primeiro
-
         segundo = self._valor_bruto(auto_id)
         if primeiro == segundo:
             return primeiro
-
         terceiro = self._valor_bruto(auto_id)
         if terceiro == primeiro or terceiro == segundo:
             return terceiro
-
         self.divergencias_de_leitura += 1
         return ""
 
@@ -301,9 +385,10 @@ class Leitor:
         )
 
     # -------------------------------------------------------- leitura --
-
-    def ler_blocos(self, papeis=None, avisar=None):
+    def ler_blocos(self, papeis=None, avisar=None, conferencia=None):
         """Le CNPJ de todos os papeis; I.E. e UF so de quem tem documento."""
+        if conferencia in POLITICAS:
+            self.conferencia = conferencia
         self.leituras = 0
         self.divergencias_de_leitura = 0
 
@@ -315,16 +400,23 @@ class Leitor:
             mapa = {c: dados[c] for c in CAMPOS if dados.get(c)}
             if mapa:
                 alvo[papel] = mapa
-
         if not alvo:
             return {}
 
         # uma varredura por leitura; descarta qualquer wrapper anterior
         self._indice = {}
+        self._confiaveis = set()
+        self._ausentes = set()
         self._indexar()
+
+        # o que nao apareceu nesta varredura nao esta na tela. Marcar aqui
+        # evita que _controle pague uma varredura nova por campo ausente.
+        pedidos = {a for m in alvo.values() for a in m.values()}
+        self._ausentes = {a for a in pedidos if a not in self._indice}
 
         cnpjs = {p: self._valor(m["cnpj"]) for p, m in alvo.items() if m.get("cnpj")}
         com_documento = [p for p, v in cnpjs.items() if v.strip()]
+        sem_documento = [p for p in alvo if p in cnpjs and not cnpjs[p].strip()]
 
         retrato = {}
         for papel, mapa in alvo.items():
@@ -342,8 +434,20 @@ class Leitor:
                 "lidos %d bloco(s) com documento em %d leitura(s)%s"
                 % (len(com_documento), self.leituras, self._aviso_instavel())
             )
+            if sem_documento:
+                avisar("sem CNPJ na tela: %s" % ", ".join(sem_documento))
+            if self._ausentes:
+                avisar("%d campo(s) inexistente(s) na tela" % len(self._ausentes))
         return retrato
 
     def ler_todos(self, avisar=None):
         """Compatibilidade com o painel."""
         return self.ler_blocos(avisar=avisar)
+
+    def estatisticas(self):
+        return {
+            "leituras": self.leituras,
+            "divergencias": self.divergencias_de_leitura,
+            "ausentes": len(self._ausentes),
+            "conferencia": self.conferencia,
+        }

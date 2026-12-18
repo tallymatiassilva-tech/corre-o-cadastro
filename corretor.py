@@ -10,13 +10,23 @@ Regras:
              ISENTO ou NAO CONTRIBUINTE.
 
 Este modulo nao grava nada: ele apenas decide qual e a I.E. correta.
+
+Desempenho em plano_de:
+  * CNPJ+UF repetido entre blocos e consultado uma unica vez. Antes, remetente
+    e destinatario com o mesmo documento gastavam duas idas ao CCC;
+  * paralelo > 1 consulta varios CNPJ ao mesmo tempo. O cache do sintegra tem
+    trava, entao a concorrencia ali e segura. O paralelismo so deve ser ligado
+    quando a fonte (CCC) tolerar chamadas simultaneas - se a fonte mantiver
+    sessao HTTP com estado ou automacao de janela, deixe em 1;
+  * a decisao e identica nos dois modos: a ordem da saida segue a ordem dos
+    blocos recebidos.
 """
 
 import re
 import unicodedata
 from dataclasses import dataclass, field
 
-from sintegra import so_digitos
+from sintegra import Consulta, agora, so_digitos
 
 # Valores legitimos de I.E. que nunca podem ser trocados por numero.
 # Sempre normalizados (sem acento, caixa alta).
@@ -243,21 +253,74 @@ def conferencias(bloco, consulta):
 # ------------------------------------------------- plano -------------------
 
 
-def plano_de(blocos, sintegra):
-    """Consulta apenas CNPJ valido e com UF. CPF e bloco sem UF nao gastam rede."""
+def _chave_consulta(bloco):
+    """Chave de consulta do bloco, ou None quando ele nem deve gastar rede."""
+    uf = (bloco.uf or "").strip().upper()[:2]
+    if (
+        tipo_documento(bloco.cnpj) == "cnpj"
+        and documento_valido(bloco.cnpj)
+        and len(uf) == 2
+    ):
+        return (uf, so_digitos(bloco.cnpj))
+    return None
+
+
+def plano_de(blocos, sintegra, paralelo=1):
+    """Consulta apenas CNPJ valido e com UF. CPF e bloco sem UF nao gastam rede.
+
+    CNPJ+UF repetido e consultado uma vez. Com paralelo > 1 as consultas
+    simultaneas acontecem, mas a ordem da saida e sempre a ordem dos blocos.
+    """
+    chave_de = {}
+    pendentes = {}
+
+    for indice, bloco in enumerate(blocos):
+        chave = _chave_consulta(bloco)
+        if chave is None:
+            continue
+        chave_de[indice] = chave
+        pendentes.setdefault(chave, None)
+
+    alvos = list(pendentes)
+
+    if alvos:
+        if paralelo > 1 and len(alvos) > 1:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
+            with ThreadPoolExecutor(max_workers=min(paralelo, len(alvos))) as pool:
+                futuros = {
+                    pool.submit(sintegra.consultar, uf, cnpj): (uf, cnpj)
+                    for uf, cnpj in alvos
+                }
+                for futuro in as_completed(futuros):
+                    chave = futuros[futuro]
+                    try:
+                        pendentes[chave] = futuro.result()
+                    except Exception as exc:
+                        pendentes[chave] = Consulta(
+                            uf=chave[0],
+                            cnpj=chave[1],
+                            status="falha",
+                            motivo=str(exc) or "erro na consulta",
+                            consultado_em=agora(),
+                        )
+        else:
+            for uf, cnpj in alvos:
+                try:
+                    pendentes[(uf, cnpj)] = sintegra.consultar(uf, cnpj)
+                except Exception as exc:
+                    pendentes[(uf, cnpj)] = Consulta(
+                        uf=uf,
+                        cnpj=cnpj,
+                        status="falha",
+                        motivo=str(exc) or "erro na consulta",
+                        consultado_em=agora(),
+                    )
+
     saida = []
-
-    for bloco in blocos:
-        consulta = None
-        uf = (bloco.uf or "").strip()
-
-        if (
-            tipo_documento(bloco.cnpj) == "cnpj"
-            and documento_valido(bloco.cnpj)
-            and len(uf) == 2
-        ):
-            consulta = sintegra.consultar(uf, bloco.cnpj)
-
+    for indice, bloco in enumerate(blocos):
+        chave = chave_de.get(indice)
+        consulta = pendentes.get(chave) if chave else None
         divergencias, impedimento = comparar(bloco, consulta)
         saida.append(
             {
