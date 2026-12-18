@@ -5,7 +5,9 @@ Regras de leitura:
   * a janela e reaproveitada entre leituras; o indice de controles NUNCA e
     reaproveitado entre registros. O Cadastro recria os Edit ao trocar de
     CT-e e um wrapper antigo devolve o valor de quando foi capturado.
-  * uma varredura por ler_blocos, em vez de uma por campo ausente.
+  * uma varredura por ler_blocos, dirigida pelos campos dos papeis marcados:
+    a arvore para de ser percorrida assim que os auto_id pedidos aparecem.
+    Antes a varredura sempre percorria os 60 Edit, mesmo com um papel so.
   * cada campo so e aceito quando as leituras concordam, conforme a politica
     de conferencia escolhida. Sem maioria, volta vazio.
   * a janela em foco precisa expor metade dos auto_id do mapa.
@@ -332,7 +334,12 @@ class Leitor:
 
     # --------------------------------------------------------- indice --
     def _indexar(self, procurados=None):
-        """Uma passada so, substituindo o indice. Para cedo quando achou tudo."""
+        """Uma passada so, substituindo o indice. Para cedo quando achou tudo.
+
+        Com procurados, a arvore deixa de ser percorrida assim que todos os
+        auto_id pedidos foram vistos. Vale muito quando o painel le poucos
+        papeis: a janela tem 60 Edit e um papel so pede 3 auto_id.
+        """
         procurados = set(procurados or ())
         indice = {}
         try:
@@ -463,13 +470,15 @@ class Leitor:
         if not alvo:
             return {}
 
-        # uma varredura por leitura; descarta qualquer wrapper anterior
+        # uma varredura por leitura, dirigida pelos campos que serao lidos:
+        # pedidos vai junto para a arvore parar assim que achou tudo. Com um
+        # papel marcado sao 3 auto_id em vez dos 60 Edit da janela inteira.
+        pedidos = {a for m in alvo.values() for a in m.values()}
         self._limpar_indice()
-        self._indexar()
+        self._indexar(pedidos)
 
         # o que nao apareceu nesta varredura nao esta na tela. Marcar aqui
         # evita que _controle pague uma varredura nova por campo ausente.
-        pedidos = {a for m in alvo.values() for a in m.values()}
         self._ausentes = {a for a in pedidos if a not in self._indice}
 
         cnpjs = {p: self._valor(m["cnpj"]) for p, m in alvo.items() if m.get("cnpj")}
