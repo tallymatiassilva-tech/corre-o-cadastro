@@ -2,7 +2,6 @@
 
 O cache e por UF + CNPJ, com validade configuravel. Esta versao corrige
 defeitos do arquivo anterior:
-
   * gravacao atomica: escreve em .tmp e faz os.replace. Antes, um desligamento
     no meio da escrita truncava o arquivo, o load falhava em silencio e TODO o
     cache era perdido;
@@ -16,9 +15,18 @@ defeitos do arquivo anterior:
   * idade_dias(), esquecer() e descarregar() para o painel mostrar a idade do
     dado e forcar consulta;
   * arquivo ilegivel e renomeado para .corrompido em vez de descartado;
-  * contadores de cache e de rede, zeraveis por lote, para o painel provar
-    quanto da consulta foi evitado. Sem eles o painel quebra em
-    zerar_contadores().
+  * tres contadores de origem, zeraveis por lote: do cache local, do cache da
+    fonte e da rede. Sem separar os dois ultimos, "3 na rede" convivia com
+    ccc 0.00s, o que e impossivel: tres consultas ao CCC custam 1.5s de pausa
+    cada, no minimo.
+
+Carimbo de origem (por que isso existe):
+    A fonte pode responder do cache dela. Antes, esta classe escrevia
+    consultado_em = agora() sobre o resultado viesse de onde viesse, e o dado
+    de 14 minutos atras passava a se declarar novo. A coluna SITUACAO deixava
+    de mostrar "(cache de Nd)" e o operador confiava num dado velho.
+    Agora, so a origem "rede" carimba a hora; "cache_fonte" preserva a data
+    original que veio no proprio resultado.
 
 Regra mantida: falha nunca entra no cache. Repetir erro por 30 dias seria pior
 do que consultar de novo.
@@ -37,6 +45,10 @@ CACHE = Path("dados/sintegra_cache.json")
 VALIDADE_DIAS = 30
 PODA_DIAS = 180
 LOTE_SUJO = 8
+
+# origens que a fonte pode declarar em Consulta.origem
+ORIGEM_REDE = "rede"
+ORIGEM_CACHE_FONTE = "cache_fonte"
 
 # uma trava por processo: protege o dicionario e a escrita do arquivo
 _TRAVA = threading.RLock()
@@ -70,6 +82,7 @@ class Consulta:
     situacao: str = ""
     motivo: str = ""
     consultado_em: str = ""
+    origem: str = ""
 
     @property
     def respondida(self):
@@ -126,6 +139,7 @@ class Sintegra:
         self.avisar = avisar
         self.rede = 0
         self.do_cache = 0
+        self.da_fonte = 0
         self._mem = {}
         self._sujos = 0
         self._carregar()
@@ -178,7 +192,6 @@ class Sintegra:
                     descartadas += 1
                     continue
                 limpo[chave] = asdict(consulta)
-
             self._mem = limpo
             if descartadas:
                 self._log(
@@ -219,6 +232,7 @@ class Sintegra:
         with _TRAVA:
             self.rede = 0
             self.do_cache = 0
+            self.da_fonte = 0
 
     # -------------------------------------------------------- consulta --
     def idade_dias(self, uf, cnpj):
@@ -256,6 +270,7 @@ class Sintegra:
                 status="falha",
                 motivo="UF ou CNPJ invalido",
                 consultado_em=agora(),
+                origem=ORIGEM_REDE,
             )
 
         chave = self._chave(uf, cnpj)
@@ -277,9 +292,26 @@ class Sintegra:
                     return consulta
 
         resultado = self.fonte(uf, cnpj)
-        resultado.consultado_em = agora()
-        with _TRAVA:
-            self.rede += 1
+
+        # A fonte pode responder do cache dela. Carimbar agora() nesse caso
+        # faria o dado velho se declarar novo, e a idade exibida na coluna
+        # SITUACAO passaria a mentir. So a rede carimba a hora.
+        origem = getattr(resultado, "origem", "") or ORIGEM_REDE
+        if origem == ORIGEM_CACHE_FONTE:
+            with _TRAVA:
+                self.da_fonte += 1
+            if not resultado.consultado_em:
+                resultado.consultado_em = agora()
+            resultado.origem = ORIGEM_CACHE_FONTE
+            self._log(
+                "cache da fonte: %s %s (de %s)"
+                % (uf, cnpj, resultado.consultado_em or "?")
+            )
+        else:
+            resultado.consultado_em = agora()
+            resultado.origem = ORIGEM_REDE
+            with _TRAVA:
+                self.rede += 1
 
         # falha nunca entra em cache: repetir erro por 30 dias seria pior
         if resultado.respondida:
@@ -287,7 +319,6 @@ class Sintegra:
                 self._mem[chave] = asdict(resultado)
                 self._sujos += 1
             self._salvar()
-
         return resultado
 
     def estatisticas(self):
@@ -304,12 +335,14 @@ class Sintegra:
             total = len(self._mem)
             rede = self.rede
             do_cache = self.do_cache
+            da_fonte = self.da_fonte
         return {
             "total": total,
             "validade_dias": self.validade_dias,
             "mais_antigo": max(idades) if idades else None,
             "rede": rede,
             "do_cache": do_cache,
+            "da_fonte": da_fonte,
         }
 
 
@@ -318,6 +351,7 @@ if __name__ == "__main__":
 
     with tempfile.TemporaryDirectory() as pasta:
         CACHE = Path(pasta) / "sintegra_cache.json"
+
         chamadas = {"n": 0}
 
         def fonte(uf, cnpj):
@@ -328,26 +362,49 @@ if __name__ == "__main__":
                 status="ok",
                 ie="127497290110",
                 situacao="HABILITADO",
+                origem=ORIGEM_REDE,
             )
 
         sin = Sintegra(fonte)
-
         a = sin.consultar("SP", "20704757000173")
         print(
             "1a consulta   : status=%s ie=%s  fonte chamada %d vez(es)"
             % (a.status, a.ie, chamadas["n"])
         )
-
         b = sin.consultar("SP", "20704757000173")
         print(
             "2a consulta   : status=%s ie=%s  fonte chamada %d vez(es)  <- cache"
             % (b.status, b.ie, chamadas["n"])
         )
-
         print("idade em cache: %s dia(s)" % sin.idade_dias("SP", "20704757000173"))
+        est = sin.estatisticas()
         print(
-            "contadores    : %d do cache, %d na rede"
-            % (sin.estatisticas()["do_cache"], sin.estatisticas()["rede"])
+            "contadores    : %d do cache local, %d do cache da fonte, %d na rede"
+            % (est["do_cache"], est["da_fonte"], est["rede"])
+        )
+
+        # fonte que responde do cache dela: nao pode carimbar a hora
+        antigo = "2026-01-01T10:00:00"
+
+        def fonte_em_cache(uf, cnpj):
+            return Consulta(
+                uf=uf,
+                cnpj=cnpj,
+                status="ok",
+                ie="999999999",
+                situacao="HABILITADO",
+                consultado_em=antigo,
+                origem=ORIGEM_CACHE_FONTE,
+            )
+
+        outra = Sintegra(fonte_em_cache)
+        outra.zerar_contadores()
+        c = outra.consultar("SP", "11111111000111")
+        print("fonte em cache: carimbo=%s  (preservado, nao lavado)" % c.consultado_em)
+        est = outra.estatisticas()
+        print(
+            "contadores    : %d do cache local, %d do cache da fonte, %d na rede"
+            % (est["do_cache"], est["da_fonte"], est["rede"])
         )
 
         ruim = sin.consultar("XX", "123")
@@ -359,5 +416,7 @@ if __name__ == "__main__":
             % (CACHE.exists(), CACHE.stat().st_size)
         )
 
-        outra = Sintegra(fonte)
-        print("reabrindo     : %d entrada(s) no cache" % outra.estatisticas()["total"])
+        reaberta = Sintegra(fonte)
+        print(
+            "reabrindo     : %d entrada(s) no cache" % reaberta.estatisticas()["total"]
+        )

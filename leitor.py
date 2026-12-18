@@ -1,7 +1,7 @@
 """Le apenas CNPJ, I.E. e UF dos blocos da tela Consulta CT-e.
 Somente leitura: nao clica em 'Editar Dados', nao escreve, nao salva.
 
-Regras de leitura (mantidas):
+Regras de leitura:
   * a janela e reaproveitada entre leituras; o indice de controles NUNCA e
     reaproveitado entre registros. O Cadastro recria os Edit ao trocar de
     CT-e e um wrapper antigo devolve o valor de quando foi capturado.
@@ -11,20 +11,21 @@ Regras de leitura (mantidas):
   * a janela em foco precisa expor metade dos auto_id do mapa.
 
 Otimizacoes:
-  * self._ausentes memoriza os campos que NAO existem na tela. Antes, cada um
-    deles disparava uma varredura completa nova: com expedidor e recebedor
-    vazios eram 6 varreduras por leitura. Agora e zero.
+  * self._ausentes memoriza os campos que NAO existem na tela. Sem isso, cada
+    um deles disparava uma varredura completa nova.
   * controle recem-varrido nao paga exists(): o indice e refeito a cada
-    ler_blocos, entao o wrapper acabou de nascer. _vivo fica so para o que
-    sobrou de uma passada anterior.
-  * politica de conferencia: 'todos' (padrao) le duas vezes cada campo,
-    'minima' confirma so CNPJ e I.E., 'nenhuma' le uma vez.
-  * _melhor_janela descreve na propria mensagem de erro o que cada janela do
-    Cadastro expoe: quantos Edit e quais auto_id.
-  * conectar() mede e relata cada etapa quando recebe avisar=. Sem isso, um
-    "conectar 4.08s" no painel nao distingue reconexao de varredura de foco.
+    ler_blocos, entao o wrapper acabou de nascer.
+  * a janela viva e checada por IsWindow do win32, nao por exists() do UIA.
+    Um wrapper UIA paga atualizacao de elemento, e neste Cadastro com 278
+    controles isso custou 4 segundos por clique no painel. IsWindow responde
+    em microssegundos e nao depende de backend.
+  * o Application e reaproveitado. connect() custa segundos e o alvo nao muda
+    enquanto o processo for o mesmo; se ficar obsoleto, cai para reconectar.
+  * conectar(avisar=) relata qual caminho foi tomado e quebra o tempo em
+    connect, _melhor_janela e set_focus.
 """
 
+import ctypes
 import json
 import time
 import unicodedata
@@ -60,6 +61,8 @@ ROTULOS = {
     "TELEFONE",
 }
 
+_user32 = None
+
 
 def sem_acento(valor):
     return unicodedata.normalize("NFKD", valor or "").encode("ascii", "ignore").decode()
@@ -74,12 +77,32 @@ def limpar_rotulo(valor):
     return bruto
 
 
+def janela_viva(handle):
+    """Existe HWND vivo? True/False, ou None quando nao da para saber.
+
+    IsWindow e win32 puro: responde na hora e nao toca na arvore UIA, ao
+    contrario de Wrapper.exists(), que paga atualizacao de elemento.
+    """
+    global _user32
+    if not handle:
+        return None
+    try:
+        if _user32 is None:
+            _user32 = ctypes.WinDLL("user32", use_last_error=True)
+            _user32.IsWindow.argtypes = [ctypes.c_void_p]
+            _user32.IsWindow.restype = ctypes.c_bool
+        return bool(_user32.IsWindow(ctypes.c_void_p(handle)))
+    except Exception:
+        return None
+
+
 class Leitor:
     def __init__(self, caminho_mapa=MAPA, conferencia="todos"):
         dados = json.loads(Path(caminho_mapa).read_text(encoding="utf-8"))
         self.processo = dados.get("processo", "")
         self.campos = dados.get("campos") or dados.get("blocos") or {}
         self.janela = None
+        self._app = None
         self._indice = {}
         self._confiaveis = set()
         self._ausentes = set()
@@ -189,52 +212,72 @@ class Leitor:
             partes.append("+%d janela(s)" % (len(vistoriadas) - JANELAS_NA_MENSAGEM))
         return " | ".join(partes)
 
+    def _aplicacao(self):
+        """Reaproveita o Application entre conexoes.
+
+        Application.connect() custa segundos e o alvo nao muda enquanto o
+        processo for o mesmo. Se o Cadastro for reiniciado, _melhor_janela
+        falha, _app e zerado e a reconexao acontece uma unica vez.
+        """
+        if self._app is not None:
+            return self._app
+        self._app = Application(backend="uia").connect(
+            path=self.processo, timeout=TIMEOUT_CONEXAO
+        )
+        return self._app
+
+    def _limpar_indice(self):
+        self._indice = {}
+        self._confiaveis = set()
+        self._ausentes = set()
+
     def conectar(self, atualizar=False, avisar=None):
         """Garante a janela e descarta o indice de controles.
 
         A janela pode ser reaproveitada entre registros. O indice, nunca:
         o Cadastro recria os Edit ao trocar de CT-e, e um wrapper antigo
         devolve o valor do momento em que foi capturado.
-
-        Com avisar=, relata qual caminho foi tomado e quebra o tempo em
-        connect, _melhor_janela e set_focus. Sem isso, um "conectar 4.08s"
-        no painel nao distingue reconexao de varredura de foco.
         """
         if not self.processo:
             raise RuntimeError("mapa.json sem a chave 'processo'")
 
         if self.janela is not None and not atualizar:
-            try:
-                if self.janela.exists(timeout=0.2):
-                    self._indice = {}
-                    self._confiaveis = set()
-                    self._ausentes = set()
-                    if avisar:
-                        avisar("conectar: janela reaproveitada")
-                    return self.janela
-                motivo = "a janela nao existe mais"
-            except Exception as exc:
-                motivo = "exists() levantou %s" % type(exc).__name__
+            vivo = janela_viva(getattr(self.janela, "handle", None))
+            if vivo is None:
+                # sem handle confiavel, cai para a checagem do UIA
+                try:
+                    vivo = bool(self.janela.exists(timeout=0.2))
+                except Exception:
+                    vivo = False
+            if vivo:
+                self._limpar_indice()
+                if avisar:
+                    avisar("conectar: janela reaproveitada")
+                return self.janela
+            motivo = "a janela nao existe mais"
         elif atualizar:
             motivo = "atualizar=True"
         else:
             motivo = "sem janela em memoria"
 
         self.janela = None
-        self._indice = {}
-        self._confiaveis = set()
-        self._ausentes = set()
+        self._limpar_indice()
         if not self.processo_rodando():
+            self._app = None
             raise RuntimeError("%s nao esta rodando nesta maquina." % self.processo)
 
         t0 = time.perf_counter()
-        app = Application(backend="uia").connect(
-            path=self.processo, timeout=TIMEOUT_CONEXAO
-        )
+        app = self._aplicacao()
         t_connect = time.perf_counter() - t0
 
         t0 = time.perf_counter()
-        self.janela = self._melhor_janela(app)
+        try:
+            self.janela = self._melhor_janela(app)
+        except Exception:
+            # o Application em cache pode apontar para um processo morto
+            self._app = None
+            app = self._aplicacao()
+            self.janela = self._melhor_janela(app)
         t_melhor = time.perf_counter() - t0
 
         t0 = time.perf_counter()
@@ -244,6 +287,7 @@ class Leitor:
             pass
         t_focus = time.perf_counter() - t0
 
+        self._limpar_indice()
         if avisar:
             avisar(
                 "conectar: RECONECTOU (%s) | connect %.2fs | "
@@ -254,21 +298,16 @@ class Leitor:
 
     def realinhar(self):
         """Reencontra a janela que expoe os campos."""
-        app = Application(backend="uia").connect(
-            path=self.processo, timeout=TIMEOUT_CONEXAO
-        )
+        app = self._aplicacao()
         self.janela = self._melhor_janela(app)
-        self._indice = {}
-        self._confiaveis = set()
-        self._ausentes = set()
+        self._limpar_indice()
         return self.janela
 
     def esquecer(self):
-        """Descarta janela e indice. Use ao trocar de CT-e."""
+        """Descarta janela, Application e indice. Use ao trocar de CT-e."""
         self.janela = None
-        self._indice = {}
-        self._confiaveis = set()
-        self._ausentes = set()
+        self._app = None
+        self._limpar_indice()
 
     # --------------------------------------------------------- indice --
     def _indexar(self, procurados=None):
@@ -404,9 +443,7 @@ class Leitor:
             return {}
 
         # uma varredura por leitura; descarta qualquer wrapper anterior
-        self._indice = {}
-        self._confiaveis = set()
-        self._ausentes = set()
+        self._limpar_indice()
         self._indexar()
 
         # o que nao apareceu nesta varredura nao esta na tela. Marcar aqui

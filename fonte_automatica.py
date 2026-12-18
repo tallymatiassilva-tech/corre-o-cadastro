@@ -7,6 +7,10 @@ operador nao pode ficar sem o app.
 Tres modos, todos devolvendo o que fonte_cache() devolve: uma funcao
 consultar(uf, cnpj). Use o helper consultar() abaixo para chamar a
 fonte sem se preocupar com a forma do retorno.
+
+forcar=True tem precedencia sobre o modo: vai ao CCC sem cache, mesmo em
+'auto'. E o que a caixa "ignorar cache" do painel precisa ligar - sem
+isso o cache de baixo responde e o dado volta carimbado como novo.
 """
 
 from caminhos import pasta_dados
@@ -54,9 +58,15 @@ def abrir_fonte(modo="auto", avisar=None, forcar=False):
     """Devolve uma fonte consultavel: funcao consultar(uf, cnpj).
 
     modo: 'auto' | 'ccc' | 'arquivo'. Qualquer outro valor vira 'auto'.
-    forcar=True ignora o cache e vai ao CCC ao vivo.
+    forcar=True ignora o cache e vai ao CCC ao vivo, em qualquer modo
+    exceto 'arquivo', que ja e um retrato congelado.
     """
-    from fonte_cache import alcancavel, fonte_cache
+    from fonte_cache import (
+        STATUS_DEGRADADO,
+        STATUS_DISPONIVEL,
+        alcancavel_detalhado,
+        fonte_cache,
+    )
 
     modo = (modo or "auto").strip().lower()
     if modo not in MODOS:
@@ -70,13 +80,28 @@ def abrir_fonte(modo="auto", avisar=None, forcar=False):
         _dizer(avisar, "fonte: arquivo indisponivel, caindo para o CCC")
         modo = "ccc"
 
-    if modo == "auto" and not forcar:
-        ok, motivo = alcancavel()
-        if ok:
-            _dizer(avisar, "fonte: CCC ao vivo")
-            return fonte_cache(avisar=avisar, forcar=forcar)
+    if forcar and modo != "arquivo":
+        estado, motivo = alcancavel_detalhado()
+        if estado != STATUS_DISPONIVEL:
+            _dizer(
+                avisar,
+                "atencao: CCC %s - forcar a consulta pode demorar ou falhar" % motivo,
+            )
+        _dizer(avisar, "fonte: CCC sem cache (forcado)")
+        return fonte_cache(avisar=avisar, forcar=True)
 
-        _dizer(avisar, "CCC inalcancavel (%s)" % motivo)
+    if modo == "auto":
+        estado, motivo = alcancavel_detalhado()
+
+        if estado == STATUS_DISPONIVEL:
+            _dizer(avisar, "fonte: CCC ao vivo")
+            return fonte_cache(avisar=avisar)
+
+        if estado == STATUS_DEGRADADO:
+            _dizer(avisar, "CCC respondeu, mas esta indisponivel: %s" % motivo)
+        else:
+            _dizer(avisar, "CCC inacessivel: %s" % motivo)
+
         if tem_arquivo():
             fonte = _abrir_arquivo(avisar)
             if fonte is not None:
@@ -86,6 +111,9 @@ def abrir_fonte(modo="auto", avisar=None, forcar=False):
             _dizer(avisar, "sem dados/ie_oficial.json: usando o cache local")
             _dizer(avisar, "para gerar o arquivo, numa maquina com acesso:")
             _dizer(avisar, "  python coletar_ie.py")
+
+        _dizer(avisar, "fonte: cache local (fonte_cache)")
+        return fonte_cache(avisar=avisar)
 
     _dizer(avisar, "fonte: CCC (fonte_cache)")
     return fonte_cache(avisar=avisar, forcar=forcar)

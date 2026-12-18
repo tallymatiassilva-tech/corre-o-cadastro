@@ -1,4 +1,4 @@
-﻿"""Verificador de I.E. em CT-e, com consulta do Simples Nacional.
+"""Verificador de I.E. em CT-e, com consulta do Simples Nacional.
 Le a tela, consulta o CCC e informa a I.E. correta.
 A referencia e o cadastro da SEFAZ, nunca o que a tela mostra.
 
@@ -12,6 +12,13 @@ Rapidez:
   * Simples com CNPJ repetido consultado uma vez
   * tempo por etapa, consultas de cache e idas a rede no log
   * idade do dado de cache visivel na coluna SITUACAO
+
+Ignorar cache:
+    A caixa chega ate o CCC com forcar=True, e nao so ao cache do Sintegra.
+    Antes ela desligava apenas a camada de cima, a de baixo respondia e o
+    resultado voltava com carimbo novo: a idade exibida mentia.
+    A instancia do Sintegra muda de chave quando a caixa muda, senao a fonte
+    nascida com forcar=False continuaria valendo pelo resto da sessao.
 
 NAO escreve nada. NAO clica em 'Editar Dados'. NAO salva.
 Interface compacta: as constantes abaixo controlam o tamanho de tudo.
@@ -70,7 +77,9 @@ COR = {
 #
 # PARALELO_SIMPLES = 1 pelo mesmo motivo: simples.py grava cache em disco e
 # precisa de trava propria antes de rodar em varias threads. A deduplicacao
-# de CNPJ repetido vale nos dois casos e nao tem risco.
+# de CNPJ repetido vale nos dois casos e nao tem risco. Note que simples.py
+# impoe INTERVALO_MINIMO global entre chamadas, entao paralelizar aqui nao
+# encurta a espera - so trocaria espera por risco.
 PARALELO_CCC = 1
 PARALELO_SIMPLES = 1
 
@@ -118,7 +127,6 @@ class Painel(tk.Tk):
         self.geometry(JANELA)
         self.minsize(*MINIMO)
         self._ajustar_fontes()
-
         self.fila = queue.Queue()
         self.ocupado = False
         self.leitor = None
@@ -130,13 +138,11 @@ class Painel(tk.Tk):
         self.copiado_auto = ""
         self.copiado_lote = False
         self._sintegra = {}
-
         self.marcados = {p: tk.BooleanVar(value=True) for p in PAPEIS}
         self.consultar_simples = tk.BooleanVar(value=True)
         self.modo_fonte = tk.StringVar(value="auto")
         self.ignorar_cache = tk.BooleanVar(value=False)
         self.conferencia = tk.StringVar(value="todos")
-
         self._montar()
         self.after(120, self._drenar)
         self.after(600, self._aquecer)
@@ -159,7 +165,6 @@ class Painel(tk.Tk):
 
         topo = ttk.Frame(self, padding=(6, 6, 6, 0))
         topo.pack(fill="x")
-
         self.botoes = {}
         for coluna, (rotulo, acao, largura) in enumerate(
             [
@@ -233,7 +238,7 @@ class Painel(tk.Tk):
         ).pack(side="left")
         ttk.Label(
             desempenho,
-            text="(consulta de novo e recarrega a fonte)",
+            text="(vai ao CCC; nao afeta o Simples)",
             style="Fraco.TLabel",
         ).pack(side="left", padx=(4, 0))
         ttk.Label(desempenho, text="conferencia", style="Fraco.TLabel").pack(
@@ -411,6 +416,7 @@ class Painel(tk.Tk):
 
     def _copiar(self, texto):
         """Publica no clipboard sem processar eventos de entrada.
+
         update() esvazia a fila inteira de eventos e pode reentrar no _drenar,
         que roda por after. update_idletasks() so despacha o desenho, que e o
         que garante que o Windows recebeu o clipboard.
@@ -428,18 +434,21 @@ class Painel(tk.Tk):
         return self.leitor
 
     def _obter_sintegra(self, modo, renovar=False):
-        """Uma instancia por fonte, reaproveitada entre cliques.
+        """Uma instancia por (fonte, ignorar_cache), reaproveitada entre cliques.
 
-        Antes Sintegra(fonte) nascia a cada clique e recarregava o cache do
-        disco. renovar=True descarta a instancia e reabre a fonte.
+        A chave inclui a caixa "ignorar cache" porque fonte_cache nasce com
+        forcar fixo: sem isso, marcar a caixa depois do primeiro clique nao
+        teria efeito nenhum, e desmarcar tambem nao.
         """
+        ignorar = bool(self.ignorar_cache.get())
+        chave = (modo, ignorar)
         if renovar:
-            self._sintegra.pop(modo, None)
-        if modo not in self._sintegra:
-            fonte = abrir_fonte(modo=modo, avisar=self.registrar)
-            self._sintegra[modo] = Sintegra(fonte, avisar=self.registrar)
-        sin = self._sintegra[modo]
-        sin.usar_cache = not self.ignorar_cache.get()
+            self._sintegra.pop(chave, None)
+        if chave not in self._sintegra:
+            fonte = abrir_fonte(modo=modo, avisar=self.registrar, forcar=ignorar)
+            self._sintegra[chave] = Sintegra(fonte, avisar=self.registrar)
+        sin = self._sintegra[chave]
+        sin.usar_cache = not ignorar
         return sin
 
     def _aquecer(self):
@@ -449,7 +458,7 @@ class Painel(tk.Tk):
         def alvo():
             try:
                 leitor = self._obter_leitor()
-                leitor.conectar()
+                leitor.conectar(avisar=self.registrar)
                 self.registrar(
                     "aquecido: %r  |  %d de %d auto_id"
                     % (
@@ -585,7 +594,7 @@ class Painel(tk.Tk):
                     pass
 
             leitor = self._obter_leitor(conferencia)
-            leitor.conectar()
+            leitor.conectar(avisar=self.registrar)
             self.registrar(
                 "janela: %r  |  %d de %d auto_id na tela"
                 % (
@@ -658,10 +667,11 @@ class Painel(tk.Tk):
                 )
             )
             self.registrar(
-                "consulta CCC: %d do cache, %d na rede   |   cache: %d registro(s), "
-                "validade %d dias%s"
+                "consulta CCC: %d do cache local, %d do cache da fonte, "
+                "%d na rede   |   cache: %d registro(s), validade %d dias%s"
                 % (
                     cache["do_cache"],
+                    cache["da_fonte"],
                     cache["rede"],
                     cache["total"],
                     cache["validade_dias"],
@@ -683,7 +693,6 @@ class Painel(tk.Tk):
         self.copiado_auto = ""
         self.copiado_lote = False
         self._limpar_tabela()
-
         contagem = {"ok": 0, "conferir": 0, "corrigir": 0, "bloqueado": 0}
         optantes, sem_simples = [], []
 
@@ -693,7 +702,6 @@ class Painel(tk.Tk):
             etiqueta = documento_formatado(b.cnpj) if b.cnpj else "-"
             if tipo == "cpf":
                 etiqueta += " CPF"
-
             certa = "-"
             curto = ""
             idade = self._idade_texto(c)
@@ -721,10 +729,14 @@ class Painel(tk.Tk):
                 situacao = "pessoa fisica, nada a corrigir"
                 curto = "CPF, nada a fazer"
                 tag = "ok"
-            elif c is None or not c.respondida:
-                situacao = "SEM CONSULTA: %s" % (
-                    (c.motivo if c else "sem resposta") or "VPN ligada?"
-                )
+            elif c is None:
+                # bloco sem CNPJ: nao houve consulta, entao "sem resposta"
+                # sugere falha de rede onde o documento esta incompleto
+                situacao = "SEM CONSULTA: sem CNPJ no documento"
+                curto = "SEM CNPJ"
+                tag = "bloqueado"
+            elif not c.respondida:
+                situacao = "SEM CONSULTA: %s" % (c.motivo or "VPN ligada?")
                 curto = "SEM CONSULTA"
                 tag = "bloqueado"
             else:
@@ -843,14 +855,12 @@ class Painel(tk.Tk):
                 text="Nada a corrigir nos papeis verificados.", foreground=COR["ok"]
             )
             return
-
         total = len(self.corretas)
         partes = []
         for iid, valor in sorted(self.corretas.items(), key=lambda t: int(t[0])):
             b = self.plano[int(iid)]["bloco"]
             partes.append("%s -> %s" % (b.papel, valor))
         lista = "   |   ".join(partes)
-
         if self.copiado_lote:
             texto = "%d I.E. copiadas como tabela   (nao cole no Cadastro)" % total
         elif self.copiado_auto and self.copiado_auto in self.corretas:
