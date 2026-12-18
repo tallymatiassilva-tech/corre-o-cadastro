@@ -10,23 +10,24 @@ Regras de leitura:
     de conferencia escolhida. Sem maioria, volta vazio.
   * a janela em foco precisa expor metade dos auto_id do mapa.
 
-Otimizacoes:
-  * self._ausentes memoriza os campos que NAO existem na tela. Sem isso, cada
-    um deles disparava uma varredura completa nova.
-  * controle recem-varrido nao paga exists(): o indice e refeito a cada
-    ler_blocos, entao o wrapper acabou de nascer.
+Custo de conexao:
   * a janela viva e checada por IsWindow do win32, nao por exists() do UIA.
     Um wrapper UIA paga atualizacao de elemento, e neste Cadastro com 278
     controles isso custou 4 segundos por clique no painel. IsWindow responde
     em microssegundos e nao depende de backend.
   * o Application e reaproveitado. connect() custa segundos e o alvo nao muda
     enquanto o processo for o mesmo; se ficar obsoleto, cai para reconectar.
+  * conectar() e serializado por trava: _aquecer e verificar rodam em
+    threads diferentes e podem chegar juntos nos primeiros segundos da
+    sessao. Sem a trava, cada um criava seu Application, varria as janelas
+    duas vezes e deixava self._app com o perdedor.
   * conectar(avisar=) relata qual caminho foi tomado e quebra o tempo em
     connect, _melhor_janela e set_focus.
 """
 
 import ctypes
 import json
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -101,6 +102,7 @@ class Leitor:
         dados = json.loads(Path(caminho_mapa).read_text(encoding="utf-8"))
         self.processo = dados.get("processo", "")
         self.campos = dados.get("campos") or dados.get("blocos") or {}
+        self._trava = threading.Lock()
         self.janela = None
         self._app = None
         self._indice = {}
@@ -232,6 +234,18 @@ class Leitor:
         self._ausentes = set()
 
     def conectar(self, atualizar=False, avisar=None):
+        """Serializa a conexao: _aquecer e verificar podem chegar juntos.
+
+        Sem a trava, dois conectar() simultaneos criam dois Application,
+        varrem as janelas duas vezes e deixam self._app com o perdedor. O
+        segundo espera o primeiro terminar e encontra "janela reaproveitada".
+        Roda em thread de trabalho, nunca na thread do Tk, entao a espera nao
+        congela a interface.
+        """
+        with self._trava:
+            return self._conectar(atualizar=atualizar, avisar=avisar)
+
+    def _conectar(self, atualizar=False, avisar=None):
         """Garante a janela e descarta o indice de controles.
 
         A janela pode ser reaproveitada entre registros. O indice, nunca:
@@ -297,17 +311,24 @@ class Leitor:
         return self.janela
 
     def realinhar(self):
-        """Reencontra a janela que expoe os campos."""
-        app = self._aplicacao()
-        self.janela = self._melhor_janela(app)
-        self._limpar_indice()
-        return self.janela
+        """Reencontra a janela que expoe os campos.
+
+        Usa a mesma trava de conectar: se um clique estiver conectando
+        enquanto isto roda, as duas varreduras competiriam pelo mesmo
+        Application e self._app poderia ficar com o perdedor.
+        """
+        with self._trava:
+            app = self._aplicacao()
+            self.janela = self._melhor_janela(app)
+            self._limpar_indice()
+            return self.janela
 
     def esquecer(self):
         """Descarta janela, Application e indice. Use ao trocar de CT-e."""
-        self.janela = None
-        self._app = None
-        self._limpar_indice()
+        with self._trava:
+            self.janela = None
+            self._app = None
+            self._limpar_indice()
 
     # --------------------------------------------------------- indice --
     def _indexar(self, procurados=None):
