@@ -1,0 +1,57 @@
+{
+  "processo": "Cadastro.exe",
+  "backend": "uia",
+  "chave_auto_id": "txtDacte",
+  "campos": {
+    "remetente": {
+      "cnpj": "txtCNPJrem",
+      "razao": "txtRazaoRem",
+      "ie": "txtIErem",
+      "endereco": "txtEnderecoRem",
+      "cep": "txtCEPrem",
+      "cidade": "txtCidadeRem",
+      "bairro": "txtBairroRem",
+      "uf": "txtEstadoRem"
+    },
+    "expedidor": {
+      "cnpj": "txtCnpjExp",
+      "razao": "txtRazaoExp",
+      "ie": "txtIeExp",
+      "endereco": "txtEndExp",
+      "cep": "txtCepExtp",
+      "cidade": "txtCidadeExp",
+      "bairro": "txtBairroExp",
+      "uf": "txtUfExp"
+    },
+    "destinatario": {
+      "cnpj": "txtCNPJdes",
+      "razao": "txtRazaoDest",
+      "ie": "txtIEdest",
+      "endereco": "txtEnderecoDEst",
+      "cep": "txtCEPdest",
+      "cidade": "txtCidadeDest",
+      "bairro": "txtBairroDest",
+      "uf": "txtEstadoDest"
+    },
+    "recebedor": {
+      "cnpj": "txtCnpjRec",
+      "razao": "txtRazaoRec",
+      "ie": "txtIeRec",
+      "endereco": "txtEndRec",
+      "cep": "txtCepRec",
+      "cidade": "txtCidadeRec",
+      "bairro": "txtBairroRec",
+      "uf": "txtUfRec"
+    },
+    "tomador": {
+      "cnpj": "txtCNPJtomador",
+      "razao": "txtRazaoTomador",
+      "ie": "txtIEtomador",
+      "endereco": "txtEndTomador",
+      "cep": "txtCEPtomador",
+      "cidade": "txtCidadeTomador",
+      "bairro": "txtBairroTomador",
+      "uf": "txtUfTomado"
+    }
+  }
+}

@@ -1,13 +1,26 @@
 ﻿# -*- coding: utf-8 -*-
 """
 diagnostico.py - teste de rede e consulta por CNPJ.
-
 Independente de Cadastro.exe, mapa.json, login e da tela do painel.
 
     python diagnostico.py                                 janela
     python diagnostico.py --cli 39674645000145 SP         console
     python diagnostico.py --host hnfe.sefaz.ba.gov.br     testa um host
     python diagnostico.py --diagnostico                   flag usada pelo painel
+
+Caminho testado, e nao so o host:
+    A primeira versao descobria a URL nos .py e jogava o path fora, testando
+    sempre https://host/. A raiz do portal da SEFAZ-BA responde 503 por
+    desenho, enquanto o formulario do CCC funciona. Resultado: o diagnostico
+    anunciava o CCC como "respondeu" (requests nao levanta excecao em 5xx) e
+    o rodape dizia "concluido sem falhas" num dia em que a home estava fora.
+    Agora cada host e testado no caminho que o app usa de verdade.
+
+Classificacao do HTTP:
+    <400  ok
+    4xx   alcancavel: o servidor respondeu, o caminho pode exigir parametro
+    5xx   degradado: o servico esta indisponivel NESTE caminho
+    sem resposta / certificado recusado = falha
 """
 
 from __future__ import annotations
@@ -39,6 +52,7 @@ MASCARAR_CNPJ = True
 # Segunda tela compacta: menor que a do painel, e limitada pela tela.
 LARGURA, ALTURA = 700, 430
 MIN_LARGURA, MIN_ALTURA = 560, 340
+FONTE_ASSINATURA = 7
 
 UFS = [
     "AC",
@@ -75,6 +89,26 @@ NOMES_UF = ("uf", "estado", "unidade_federativa", "sigla")
 NOMES_CERT = ("ignor", "ssl", "cert", "verif", "insecure", "validate")
 NOMES_FONTE = ("fonte", "provedor")
 
+# classificacao do teste de HTTP
+STATUS_OK = "ok"
+STATUS_ALCANCAVEL = "alcancavel"
+STATUS_DEGRADADO = "degradado"
+STATUS_FORA = "fora"
+
+UA = "VerificadorIE-diagnostico"
+
+# Hosts conhecidos, usados quando nao ha .py para raspar (build congelado,
+# por exemplo). O caminho do CCC e o do formulario, nao da home.
+HOSTS_CONHECIDOS = [
+    (
+        "hnfe.sefaz.ba.gov.br",
+        "/servicos/nfenc/Modulos/Geral/NFENC_consulta_cadastro_ccc.aspx",
+    ),
+    ("brasilapi.com.br", "/api/cnpj/v1/"),
+    ("minhareceita.org", "/"),
+    ("www8.receita.fazenda.gov.br", "/SimplesNacional/"),
+]
+
 # --------------------------------------------------- store do sistema (SSL)
 # MUITO IMPORTANTE: isto roda antes de qualquer requests/urllib3.
 # O Python ja le o store do Windows pelo modulo ssl; o requests nao, porque
@@ -101,8 +135,23 @@ def pasta_base():
 
 
 def pasta_dados():
-    d = pasta_base() / "dados"
-    d.mkdir(exist_ok=True)
+    """A pasta dados do app, nao uma paralela.
+
+    Se caminhos.py existir, usa a dele: o app ancora o projeto por la, e uma
+    segunda implementacao pode divergir (cwd diferente, app congelado), com o
+    log indo para um lado e o cache para o outro. Sem caminhos.py, calcula a
+    partir deste arquivo, que e o mais confiavel que existe aqui.
+    """
+    try:
+        from caminhos import pasta_dados as pasta_do_app
+
+        d = Path(pasta_do_app())
+    except Exception:
+        d = pasta_base() / "dados"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
     return d
 
 
@@ -142,7 +191,7 @@ def nova_sessao(ignorar_certificado=False):
 
     s = requests.Session()
     s.trust_env = True
-    s.headers["User-Agent"] = "VerificadorIE-diagnostico"
+    s.headers["User-Agent"] = UA
     if ignorar_certificado:
         s.verify = False
         try:
@@ -166,6 +215,13 @@ def arquivo_hosts():
     return pasta_dados() / "hosts_rede.txt"
 
 
+def _host_de(texto):
+    """Aceita 'host', 'host/caminho' ou 'https://host/caminho' e devolve o host."""
+    t = re.sub(r"^https?://", "", (texto or "").strip(), flags=re.I)
+    t = t.split("#")[0].split("?")[0].strip(".,;")
+    return t.split("/")[0].split(":")[0].strip().lower()
+
+
 def hosts_salvos():
     arq = arquivo_hosts()
     if not arq.exists():
@@ -184,8 +240,14 @@ def hosts_salvos():
 def salvar_hosts(hosts):
     try:
         arq = arquivo_hosts()
-        atuais = hosts_salvos()
-        novos = [h for h in hosts if h and h not in atuais]
+        atuais = {_host_de(h) for h in hosts_salvos()}
+        novos = []
+        for bruto in hosts:
+            limpo = (bruto or "").strip()
+            chave = _host_de(limpo)
+            if chave and chave not in atuais:
+                atuais.add(chave)
+                novos.append(limpo)
         if not novos:
             return
         with open(arq, "a", encoding="utf-8") as f:
@@ -197,8 +259,33 @@ def salvar_hosts(hosts):
         pass
 
 
+def _separar_host_caminho(texto):
+    """(host, caminho). O caminho e preservado: a raiz mente em varios portais."""
+    limpo = re.sub(r"^https?://", "", (texto or "").strip(), flags=re.I)
+    limpo = limpo.split("#")[0].split("?")[0].strip(".,;")
+    if "/" in limpo:
+        host, _, resto = limpo.partition("/")
+        caminho = "/" + resto
+    else:
+        host, caminho = limpo, "/"
+    host = host.split(":")[0].strip().lower()
+    return host, caminho or "/"
+
+
 def hosts_do_projeto(pasta):
-    hosts = set()
+    """[(host, caminho)] descobertos nos .py do projeto, mais os salvos.
+
+    Antes devolvia so o host e o teste montava https://host/. O path que o app
+    usa era jogado fora, e a raiz do portal da SEFAZ responde 503 por desenho.
+    """
+    alvos = {}
+
+    def guardar(host, caminho):
+        if not host or "localhost" in host or "127.0.0.1" in host:
+            return
+        if host not in alvos or len(caminho) > len(alvos[host]):
+            alvos[host] = caminho
+
     for arq in Path(pasta).glob("*.py"):
         if arq.name == "diagnostico.py":
             continue
@@ -207,12 +294,16 @@ def hosts_do_projeto(pasta):
         except OSError:
             continue
         for url in re.findall(r"https?://[^\s\"'\)<>\]]+", texto):
-            host = re.sub(r"^https?://", "", url)
-            host = host.split("/")[0].split(":")[0].strip(".,;")
-            if host and "localhost" not in host and "127.0.0.1" not in host:
-                hosts.add(host)
-    hosts.update(hosts_salvos())
-    return sorted(hosts)
+            guardar(*_separar_host_caminho(url))
+
+    for bruto in hosts_salvos():
+        guardar(*_separar_host_caminho(bruto))
+
+    # sem .py (build congelado), estes garantem o caminho certo do CCC
+    for host, caminho in HOSTS_CONHECIDOS:
+        guardar(host, caminho)
+
+    return sorted(alvos.items())
 
 
 def _proxy_do_windows():
@@ -266,28 +357,43 @@ def testar_tls(host):
         return {"falha": "TLS falhou (%s)" % (e.strerror or e)}
 
 
+def _classificar(codigo, certificado):
+    """Codigo HTTP -> estado. 5xx e servico indisponivel, nao sucesso."""
+    if 500 <= codigo < 600:
+        estado = STATUS_DEGRADADO
+    elif codigo >= 400:
+        estado = STATUS_ALCANCAVEL
+    else:
+        estado = STATUS_OK
+    return {"http": codigo, "certificado": certificado, "estado": estado}
+
+
 def _http_urllib(url):
+    import urllib.error
     import urllib.request
 
+    pedido = urllib.request.Request(url, headers={"User-Agent": UA})
     try:
-        with urllib.request.urlopen(url, timeout=TIMEOUT) as r:
-            return {"http": r.status, "certificado": "validado"}
+        with urllib.request.urlopen(pedido, timeout=TIMEOUT) as r:
+            return _classificar(r.status, "validado (ssl do Python)")
+    except urllib.error.HTTPError as exc:
+        return _classificar(exc.code, "validado (ssl do Python)")
     except Exception as e:
         return {"falha": "%s: %s" % (type(e).__name__, str(e)[:150])}
 
 
-def testar_http(host):
-    """GET real. Diz se a falha e CA ausente ou interceptacao de verdade."""
-    url = "https://%s/" % host
+def testar_http(host, caminho="/"):
+    """GET real, no caminho que o app usa. Diz se a falha e CA, interceptacao
+    ou servico indisponivel."""
+    url = "https://%s%s" % (host, caminho or "/")
     try:
         import requests
     except ImportError:
         return _http_urllib(url)
-
     try:
         r = nova_sessao().get(url, timeout=TIMEOUT)
         via = "store do Windows (truststore)" if _TRUSTSTORE else "certifi"
-        return {"http": r.status_code, "certificado": "validado via " + via}
+        return _classificar(r.status_code, "validado via " + via)
     except requests.exceptions.ProxyError as e:
         return {"falha": "proxy recusou: %s" % str(e)[:150]}
     except requests.exceptions.Timeout:
@@ -296,12 +402,10 @@ def testar_http(host):
         texto = str(e)
         if "SSL" not in texto and "certificate" not in texto.lower():
             return {"falha": "%s: %s" % (type(e).__name__, texto[:150])}
-
     try:
         nova_sessao(ignorar_certificado=True).get(url, timeout=TIMEOUT)
     except Exception:
         return {"falha": "nao respondeu nem sem verificacao - nao e o certificado"}
-
     # o requests recusou. o Python (ssl) confia? ele le o store do Windows.
     try:
         with socket.create_connection((host, 443), timeout=TIMEOUT) as sock:
@@ -310,7 +414,6 @@ def testar_http(host):
         windows_confia = True
     except Exception:
         windows_confia = False
-
     if windows_confia:
         dica = (
             "truststore ja esta ativo - reinicie o terminal para valer"
@@ -327,33 +430,42 @@ def testar_http(host):
     }
 
 
-def testar_host(host, log):
-    log("== %s" % host)
-
+def testar_host(host, caminho, log):
+    alvo = host if caminho in ("", "/") else "%s%s" % (host, caminho)
+    log("== %s" % alvo)
     r = testar_dns(host)
     if "falha" in r:
         log("   DNS      FALHOU - %s" % r["falha"])
         log("            VPN desconectada, ou o host so existe na rede interna.")
         return False
     log("   DNS      %s" % r["ip"])
-
     r = testar_tcp(host)
     if "falha" in r:
         log("   TCP 443  FALHOU - %s" % r["falha"])
         log("            Firewall ou proxy corporativo. Precisa liberacao de TI.")
         return False
     log("   TCP 443  ok")
-
     r = testar_tls(host)
     if "falha" in r:
         log("   TLS      FALHOU - %s" % r["falha"])
     else:
         log("   TLS      %s | ate %s | emissor %s" % (r["tls"], r["ate"], r["emissor"]))
-
-    r = testar_http(host)
+    r = testar_http(host, caminho)
     if "falha" in r:
         log("   HTTP     FALHOU - %s" % r["falha"])
         return False
+    estado = r.get("estado", STATUS_OK)
+    if estado == STATUS_DEGRADADO:
+        log("   HTTP     %s - servico indisponivel NESTE caminho" % r["http"])
+        log("            A pagina que o app usa respondeu 5xx. Nao e a VPN.")
+        return False
+    if estado == STATUS_ALCANCAVEL:
+        log(
+            "   HTTP     %s - respondeu, mas recusou o caminho (%s)"
+            % (r["http"], r["certificado"])
+        )
+        log("            O servidor esta no ar. Pode faltar parametro na URL.")
+        return True
     log("   HTTP     %s - respondeu (%s)" % (r["http"], r["certificado"]))
     return True
 
@@ -361,7 +473,6 @@ def testar_host(host, log):
 # ----------------------------------------------------------------- consulta
 def _fonte_ccc():
     """A fonte que o app usa: fonte_cache() devolve consultar(uf, cnpj).
-
     forcar=True ignora o cache e vai ao CCC ao vivo, que e o que um
     diagnostico de rede precisa medir.
     """
@@ -382,9 +493,7 @@ def _kwargs_da_assinatura(funcao, cnpj, uf, ignorar, fonte=None):
         params = inspect.signature(funcao).parameters
     except (ValueError, TypeError):
         return None, []
-
     kwargs, faltando, tem_doc = {}, [], False
-
     for nome, p in params.items():
         if nome in ("self", "cls"):
             continue
@@ -406,7 +515,6 @@ def _kwargs_da_assinatura(funcao, cnpj, uf, ignorar, fonte=None):
             kwargs[nome] = ignorar
         elif p.default is p.empty:
             faltando.append(nome)
-
     return (kwargs or None), faltando
 
 
@@ -418,7 +526,6 @@ def _criar_instancia(classe, cnpj, uf, ignorar_certificado):
             "fonte de consulta indisponivel: o diagnostico nao "
             "conseguiu criar a fonte via fonte_cache."
         )
-
     tentativas = [
         {"fonte": fonte, "usar_cache": False},
         {"fonte": fonte},
@@ -433,7 +540,6 @@ def _criar_instancia(classe, cnpj, uf, ignorar_certificado):
             continue
         except Exception as e:
             return None, "%s() falhou: %s: %s" % (nome, type(e).__name__, e)
-
     kwargs, faltando = _kwargs_da_assinatura(
         classe.__init__, cnpj, uf, ignorar_certificado, fonte
     )
@@ -458,7 +564,6 @@ def _criar_instancia(classe, cnpj, uf, ignorar_certificado):
 def consultar_pelo_codigo(cnpj, uf, ignorar_certificado=False):
     if ignorar_certificado and not _TRUSTSTORE:
         ssl._create_default_https_context = ssl._create_unverified_context
-
     try:
         mod = importlib.import_module(MODULO_CONSULTA)
     except Exception as e:
@@ -467,7 +572,6 @@ def consultar_pelo_codigo(cnpj, uf, ignorar_certificado=False):
             type(e).__name__,
             e,
         ), False
-
     classe = getattr(mod, CLASSE_CONSULTA, None)
     if classe is None:
         disponiveis = [n for n in dir(mod) if n[:1].isupper()]
@@ -475,11 +579,9 @@ def consultar_pelo_codigo(cnpj, uf, ignorar_certificado=False):
             "%s nao existe em %s.py. Classes no modulo: %s. Ajuste o bloco AJUSTES."
             % (CLASSE_CONSULTA, MODULO_CONSULTA, ", ".join(disponiveis) or "nenhuma")
         ), False
-
     inst, erro = _criar_instancia(classe, cnpj, uf, ignorar_certificado)
     if inst is None:
         return erro, False
-
     metodo = getattr(inst, METODO_CONSULTA, None)
     if not callable(metodo):
         publicos = [
@@ -489,13 +591,11 @@ def consultar_pelo_codigo(cnpj, uf, ignorar_certificado=False):
             "metodo %s nao existe em %s. Metodos: %s"
             % (METODO_CONSULTA, CLASSE_CONSULTA, ", ".join(publicos[:12]) or "nenhum")
         ), False
-
     kwargs, faltando = _kwargs_da_assinatura(metodo, cnpj, uf, ignorar_certificado)
     if faltando:
         return (
             "%s.%s exige: %s" % (CLASSE_CONSULTA, METODO_CONSULTA, ", ".join(faltando))
         ), False
-
     try:
         if kwargs:
             res = metodo(**kwargs)
@@ -506,13 +606,48 @@ def consultar_pelo_codigo(cnpj, uf, ignorar_certificado=False):
         return "erro na consulta: %s: %s" % (type(e).__name__, e), False
 
 
+def testar_simples(cnpj, log):
+    """Consulta o Simples de verdade.
+
+    Os hosts acima provam que brasilapi e minhareceita respondem HTTP; isto
+    prova que entregam o campo. Sem esta secao, uma falha de Simples nao
+    tinha diagnostico nenhum aqui.
+    """
+    log("")
+    log("== Simples Nacional (consulta real)")
+    try:
+        from simples import consultar_simples
+    except Exception as exc:
+        log("   nao importou simples: %s: %s" % (type(exc).__name__, exc))
+        return False
+    try:
+        achado = consultar_simples(
+            cnpj, forcar=True, avisar=lambda t: log("   " + str(t))
+        )
+    except Exception as exc:
+        log("   consulta falhou: %s: %s" % (type(exc).__name__, exc))
+        return False
+    log("   status   %s" % achado.rotulo)
+    if achado.detalhe:
+        log("   detalhe  %s" % achado.detalhe)
+    if achado.respondida:
+        return True
+    log("   motivo   %s" % (achado.motivo or "sem motivo"))
+    log("            Rode: python simples.py --bruto %s" % cnpj)
+    return False
+
+
 # ---------------------------------------------------------------------- log
-def gravar_log(texto):
+def gravar_log(texto, cnpj=""):
+    """Grava o log. O CNPJ sem mascara fica so aqui: a tela pode ser
+    compartilhada, o arquivo e local e serve para achar o caso depois."""
     try:
         caminho = pasta_dados() / "rede.log"
         with open(caminho, "a", encoding="utf-8") as f:
             f.write("\n" + "=" * 60 + "\n")
             f.write("%s\n" % datetime.now().strftime("%d/%m/%Y %H:%M:%S"))
+            if cnpj and MASCARAR_CNPJ:
+                f.write("cnpj sem mascara: %s\n" % formatar_cnpj(cnpj))
             f.write(texto + "\n")
         return str(caminho)
     except Exception:
@@ -523,7 +658,8 @@ def gravar_log(texto):
 class JanelaDiagnostico(tk.Toplevel):
     def __init__(self, pai=None):
         super().__init__(pai)
-        self.title("Diagnostico de rede  |  " + tema.AUTORA)
+        # assinatura so no rodape: o titulo aparece na barra de tarefas
+        self.title("Diagnostico de rede")
         self.geometry("%dx%d" % (LARGURA, ALTURA))
         self.minsize(MIN_LARGURA, MIN_ALTURA)
         tema.aplicar(self)
@@ -574,10 +710,12 @@ class JanelaDiagnostico(tk.Toplevel):
         self.entrada = ttk.Entry(topo, width=20)
         self.entrada.grid(row=0, column=1, padx=(6, 12))
         self.entrada.bind("<Return>", lambda _e: self.iniciar())
+
         ttk.Label(topo, text="UF").grid(row=0, column=2, sticky="w")
         self.uf = ttk.Combobox(topo, values=UFS, width=4, state="readonly")
         self.uf.set("SP")
         self.uf.grid(row=0, column=3, padx=(6, 12))
+
         self.btn_colar = ttk.Button(topo, text="Colar", width=8, command=self.colar)
         self.btn_colar.grid(row=0, column=4, padx=(0, 6))
         self.btn_testar = ttk.Button(
@@ -688,7 +826,6 @@ class JanelaDiagnostico(tk.Toplevel):
             if extra:
                 novos = [h for h in re.split(r"[,\s]+", extra) if h]
                 salvar_hosts(novos)
-
             self.log("CNPJ " + mascarar(cnpj) + "   UF " + uf)
             self.log("pasta " + str(pasta_base()))
             self.log("")
@@ -711,29 +848,28 @@ class JanelaDiagnostico(tk.Toplevel):
                 "   ignorar cert.     " + ("sim" if ignorar_certificado else "nao")
             )
             self.log("")
-
             hosts = hosts_do_projeto(pasta_base())
             if not hosts:
                 self.log("nenhum host conhecido.")
                 self.log("preencha o campo Host extra com o endereco do CCC.")
                 falhou = True
-            for host in hosts:
-                if not testar_host(host, self.log):
+            for host, caminho in hosts:
+                if not testar_host(host, caminho, self.log):
                     falhou = True
-
             self.log("")
             self.log("== consulta pelo proprio codigo")
             resultado, ok = consultar_pelo_codigo(cnpj, uf, ignorar_certificado)
             self.log("   " + resultado)
             if not ok:
                 falhou = True
-
+            if not testar_simples(cnpj, self.log):
+                falhou = True
         except Exception as e:
             falhou = True
             self.log("ERRO: %s" % e)
             self.log(traceback.format_exc())
         finally:
-            caminho = gravar_log("\n".join(self.linhas))
+            caminho = gravar_log("\n".join(self.linhas), cnpj)
             if caminho:
                 self.log("")
                 self.log("log salvo em " + caminho)
@@ -764,7 +900,6 @@ def rodar_standalone():
 # ------------------------------------------------------------------ console
 def _cli():
     args = [a for a in sys.argv[2:] if not a.startswith("--")]
-
     hosts_arg = []
     for i, a in enumerate(sys.argv):
         if a == "--host" and i + 1 < len(sys.argv):
@@ -772,14 +907,12 @@ def _cli():
     if hosts_arg:
         salvar_hosts(hosts_arg)
         print("hosts a testar: %s\n" % ", ".join(hosts_arg))
-
     if args:
         cnpj = normalizar_cnpj(args[0])
         uf = args[1].strip().upper() if len(args) > 1 else "SP"
     else:
         cnpj = normalizar_cnpj(input("CNPJ: "))
         uf = (input("UF: ") or "SP").strip().upper()
-
     print("CNPJ %s  UF %s" % (mascarar(cnpj), uf))
     print(
         "ssl: %s\n"
@@ -789,13 +922,18 @@ def _cli():
             else "certifi (%s)" % _TRUSTSTORE_ERRO
         )
     )
-
-    for host in hosts_do_projeto(pasta_base()):
-        testar_host(host, lambda t: print(t))
-
+    falhou = False
+    for host, caminho in hosts_do_projeto(pasta_base()):
+        if not testar_host(host, caminho, lambda t: print(t)):
+            falhou = True
     print("\nconsulta:")
-    msg, _ = consultar_pelo_codigo(cnpj, uf)
+    msg, ok = consultar_pelo_codigo(cnpj, uf)
     print("   " + msg)
+    if not ok:
+        falhou = True
+    if not testar_simples(cnpj, lambda t: print(t)):
+        falhou = True
+    print("\n%s" % ("COM FALHAS" if falhou else "sem falhas"))
 
 
 if __name__ == "__main__":

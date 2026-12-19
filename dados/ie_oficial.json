@@ -1,0 +1,24 @@
+{
+  "gerado_em": "2026-12-16T11:10:07-03:00",
+  "fonte": "CCC SEFAZ-BA",
+  "registros": [
+    {
+      "uf": "SC",
+      "cnpj": "48929372000123",
+      "status": "ok",
+      "ie": "262060396",
+      "razao": "ESTALEIRO DIVERPRO PRODUTOS E SERVICOS NAUTICOS LTDA",
+      "situacao": "Habilitado como contribuinte na UF",
+      "motivo": ""
+    },
+    {
+      "uf": "SP",
+      "cnpj": "39674645000145",
+      "status": "ok",
+      "ie": "636595774114",
+      "razao": "GLM TRANSPORTES LTDA",
+      "situacao": "Habilitado como contribuinte na UF",
+      "motivo": "CNPJ com 2 inscricoes no CCC; usada a habilitada"
+    }
+  ]
+}

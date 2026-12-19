@@ -1,8 +1,20 @@
-pywinauto==0.6.9
-comtypes==1.5.0
-truststore==0.10.5
-requests==2.34.2
-validate-docbr==2.0.1
-certifi==2026.10.19
-pyinstaller==6.22.3
-pyinstaller-hooks-contrib==2026.10
+# Dependencias de empacotamento. Nao vao para o executavel.
+#
+#     pip install -r requirements-build.txt
+#
+# Herda o runtime: o PyInstaller precisa importar os mesmos modulos que o
+# app usa para descobrir as dependencias.
+-r requirements.txt
+
+# --- empacotador ---
+# Comece pela linha 6.x. Se o executavel ABRIR e falhar em runtime com
+# "CUIAutomation" ou "No module named pythoncom", troque para:
+#     pyinstaller==5.13.2
+# A 5.13.2 e a ultima com suporte a Python 3.12 e nao tem a regressao
+# relatada na 6.0.0 com pywinauto. E a unica troca necessaria nesse caso.
+pyinstaller>=6.0,<7
+
+# Hooks de terceiros: traz o hook do pywinauto pronto.
+# Vem junto com o pyinstaller; listado para deixar explicito que o build
+# depende dele.
+pyinstaller-hooks-contrib>=2024.0

@@ -7,15 +7,26 @@ A VPN ligada e o que da acesso ao CCC. Este modulo:
     4. lembra qual radio do CCC respondeu, para nao repetir a tentativa
        que falhou (cada tentativa errada custa a pausa inteira)
 
+GRAVACAO ATOMICA (o que esta versao acrescenta)
+
+    salvar_cache escrevia direto no arquivo com write_text. Um desligamento
+    no meio da escrita truncava o JSON, o carregar_cache falhava em silencio
+    no except e TODO o cache se perdia.
+
+    O sintegra.py ja tinha sido corrigido; esta camada nao. E o prejuizo
+    aqui e maior, porque este arquivo guarda a I.E. de cada CNPJ ja
+    consultado - o dado mais caro de recuperar, que depende de VPN ligada e
+    do CCC no ar.
+
+    Agora escreve em .tmp, faz os.replace, e uma trava por processo protege
+    arquivo e dicionario.
+
 Sonda (por que ela mudou):
     Uma sonda so vale se fizer a MESMA requisicao que o app faz. A antiga
-    diferia em dois pontos: batia na home do portal, que devolve 5xx com
-    frequencia, e se apresentava como Python-urllib, enquanto o ccc.py usa
-    User-Agent de navegador. Resultado: anunciava "servico indisponivel"
-    um segundo antes de tres consultas responderem com sucesso. No modo
-    auto isso fazia o app desistir do CCC e servir dados/ie_oficial.json.
-    Agora a sonda usa a URL do formulario e o mesmo UA do ccc.py.
-    Use "python fonte_cache.py --sonda" para ver as quatro combinacoes.
+    batia na home do portal, que devolve 5xx com frequencia, e se
+    apresentava como Python-urllib, enquanto o ccc.py usa User-Agent de
+    navegador. Resultado: anunciava "servico indisponivel" um segundo antes
+    de tres consultas responderem com sucesso.
 
 Camadas de cache, e por que isso importa:
     Este modulo e a camada de BAIXO (dados/cache_ccc.json, 7 dias).
@@ -23,11 +34,10 @@ Camadas de cache, e por que isso importa:
     e so chama a fonte quando a dele vence. Consequencia pratica: na
     operacao normal a validade efetiva e a de CIMA, 30 dias; a de baixo
     so e exercitada quando a de cima vence ou e descartada.
-
-    Por isso "ignorar cache" no painel precisa chegar ate aqui, com
-    forcar=True. Desligar apenas a camada de cima faz este modulo
-    responder do cache dele, e o resultado voltava com carimbo novo:
-    a idade exibida na coluna SITUACAO passava a mentir.
+    Por isso a coluna SITUACAO pode mostrar dado de semanas mesmo com
+    "ignorar cache" marcado no painel - o checkbox desliga so a camada de
+    cima. Para forcar de verdade:
+        python fonte_cache.py <UF> <CNPJ> --forcar
 
 Origem do dado (campo Consulta.origem):
     "rede"        consultou o CCC agora
@@ -48,7 +58,9 @@ Uso:
 """
 
 import json
+import os
 import sys
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
@@ -81,30 +93,51 @@ STATUS_DISPONIVEL = "disponivel"
 STATUS_DEGRADADO = "degradado"
 STATUS_FORA = "fora"
 
+# uma trava por processo: protege o dicionario e a escrita do arquivo
+_TRAVA = threading.RLock()
+
 
 # ------------------------------------------------------------ cache ------
-
-
 def _vazio():
     return {"gerado": "", "registros": {}}
 
 
 def carregar_cache():
-    if not CACHE.exists():
-        return _vazio()
-    try:
-        dados = json.loads(CACHE.read_text(encoding="utf-8"))
-    except Exception:
-        return _vazio()
-    if not isinstance(dados.get("registros"), dict):
-        dados["registros"] = {}
-    return dados
+    with _TRAVA:
+        if not CACHE.exists():
+            return _vazio()
+        try:
+            dados = json.loads(CACHE.read_text(encoding="utf-8"))
+        except Exception:
+            return _vazio()
+        if not isinstance(dados.get("registros"), dict):
+            dados["registros"] = {}
+        return dados
 
 
 def salvar_cache(dados):
-    CACHE.parent.mkdir(parents=True, exist_ok=True)
-    dados["gerado"] = datetime.now().isoformat(timespec="seconds")
-    CACHE.write_text(json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8")
+    """Gravacao atomica: escreve em .tmp e faz os.replace.
+
+    Antes era CACHE.write_text() direto. Um desligamento no meio da escrita
+    truncava o JSON, o load falhava em silencio no except e TODO o cache se
+    perdia - inclusive a I.E. de cada CNPJ ja consultado, que e o dado mais
+    caro de recuperar (depende de VPN e do CCC no ar).
+    """
+    with _TRAVA:
+        dados["gerado"] = datetime.now().isoformat(timespec="seconds")
+        temporario = CACHE.with_suffix(".tmp")
+        try:
+            CACHE.parent.mkdir(parents=True, exist_ok=True)
+            temporario.write_text(
+                json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            os.replace(temporario, CACHE)
+        except Exception as exc:
+            try:
+                temporario.unlink()
+            except Exception:
+                pass
+            raise RuntimeError("nao consegui gravar o cache: %s" % exc)
 
 
 def chave(uf, cnpj):
@@ -125,8 +158,6 @@ def estado_cache():
 
 
 # ------------------------------------------------------ conectividade ----
-
-
 def url_de_sondagem():
     """A URL que o app realmente consulta, lida do ccc.py.
 
@@ -210,8 +241,6 @@ def sondar(timeout=15):
 
 
 # --------------------------------------------------------------- fonte ---
-
-
 def _data(valor):
     try:
         return datetime.fromisoformat(valor)
@@ -317,7 +346,6 @@ def fonte_cache(
         resultado = vivo(uf, cnpj)
         resultado.origem = ORIGEM_REDE
         resultado.consultado_em = ""
-
         if avisar:
             avisar("ao vivo: %s %s -> %s" % (uf, numero, resultado.status))
 
@@ -335,14 +363,12 @@ def fonte_cache(
             if radio:
                 dados["radio_ok"] = radio
             salvar_cache(dados)
-
         return resultado
 
     return consultar
 
 
 # ------------------------------------------------------------------ cli --
-
 ROTULO_CCC = {
     STATUS_DISPONIVEL: "DISPONIVEL",
     STATUS_DEGRADADO: "INDISPONIVEL",
@@ -358,7 +384,6 @@ def main():
     if "--status" in sys.argv:
         est = estado_cache()
         estado, motivo = alcancavel_detalhado()
-
         print("cache:  %s" % est["arquivo"])
         print("total:  %d registro(s), %d com I.E." % (est["total"], est["ok"]))
         print("gerado: %s" % (est["gerado"] or "nunca"))
@@ -387,7 +412,6 @@ def main():
     forcar = "--forcar" in sys.argv
     consultar = fonte_cache(forcar=forcar, avisar=print)
     c = consultar(args[0], args[1])
-
     print()
     print("status:   %s" % c.status)
     print("ie:       %s" % (c.ie or "-"))

@@ -57,3 +57,18 @@ modelo.py
 motor.py
 teste_demo.py
 validacao.py
+# respostas cruas de consulta: contem I.E. e CNPJ de terceiros
+resposta_*.html
+resposta_*.json
+resposta_*.txt
+# caches e dumps locais
+dados/*.db
+dados/*.log
+dados/*.csv
+dados/sintegra_cache.json
+dados/cache_ccc.json
+dados/cache_simples.json
+# artefatos de build e transporte
+_pacote/
+VerificadorIE_transporte*.zip
+*.pyc

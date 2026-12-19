@@ -9,3 +9,33 @@ certifi==2026.11.20
 # --- build ---
 pyinstaller==6.22.3
 pyinstaller-hooks-contrib==2026.11
+# Dependencias de execucao do Verificador de I.E. em CT-e.
+#
+# Python 3.12 (a versao do .venv onde o app roda hoje).
+#
+# As faixas sao MINIMAS de proposito. O .venv atual funciona, e um pin
+# adivinhado poderia forcara downgrade de algo que ja esta certo. Para
+# congelar a versao exata da maquina que funciona:
+#
+#     pip freeze > requirements-lock.txt
+#
+# Depois compare: se o lock tiver versao maior que a faixa daqui, o lock manda.
+
+# --- automacao de janela: e o coracao do leitor.py ---
+# pywinauto usa backend "uia", que depende do comtypes e do pywin32.
+pywinauto>=0.6.9
+comtypes>=1.2.0
+pywin32>=306
+
+# --- processo do Cadastro (leitor.processo_rodando) ---
+psutil>=5.9
+
+# --- rede: CCC, Simples Nacional, BrasilAPI ---
+requests>=2.31
+urllib3>=2.0
+certifi
+
+# --- CA brasileira (ICP-Brasil) ---
+# Alinha o requests ao store do Windows. Sem isto o HTTPS falha com a rede
+# perfeita, e o diagnostico acusa "CA ausente no certifi".
+truststore>=0.8
